@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+### Security
+
+- Rebuild the webhook on Go `1.27.5`, `golang.org/x/net` `v0.65.0` and a current `gcr.io/distroless/static-debian13:nonroot` digest. This clears the 9 fixable findings that have failed the daily release scan of the `0.7.2` image on every published architecture since 2026-11-11:
+  - Go standard library `1.27.3`: CVE-2026-97054 (MEDIUM); and CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050 and CVE-2026-97053 (no severity assigned).
+  - `golang.org/x/net` `v0.62.0`: CVE-2026-97044 and CVE-2026-97047 (no severity assigned).
+- `govulncheck` reported five of the standard library advisories as reachable from the webhook's HTTP client and server, which blocked CI on every dependency update since then. The `0.8.0` image has no findings on any published architecture.
+- The bundled ExternalDNS controller stays on `v0.24.0`, pinned by the same digest, because it is still the newest upstream release. Its image now reports 17 findings on every architecture. One is HIGH: CVE-2026-78661 in `golang.org/x/net` `v0.61.0`, which had no severity assigned when `0.7.2` shipped. Three are MEDIUM: CVE-2026-97045 (`golang.org/x/net`), CVE-2026-97054 (Go `1.27.3`) and CVE-2026-128085 (`go.opentelemetry.io/otel/trace`). The other 13 have no severity assigned. They are the Go `1.27.3` and `golang.org/x/net` findings listed above; GO-2026-5932 (`golang.org/x/crypto/openpgp`); and four advisories in upstream's Debian 12 base (DLA-4792-1, DLA-4854-1 and DLA-4867-1 for `tzdata`, and DLA-4845-1 for `ca-certificates`). The HIGH finding sets this package's Artifact Hub grade to D until upstream publishes a rebuilt controller. The daily `scan-bundled-controller` job fails as soon as a newer stable release scans better.
+
+### ExternalDNS chart 1.24.0
+
+- Move the dependency to the official ExternalDNS chart `1.24.0`, whose appVersion is `0.24.0`. The rendered `app.kubernetes.io/version` label now matches the running controller. With this chart's defaults the rendered manifests otherwise differ from `0.7.2` only in the webhook image tag and the `helm.sh/chart` label.
+- New upstream values, set under `external-dns`: `eventsEmit`, which sets `--events-emit` and grants the `events.k8s.io` `create` permission it needs; `fqdnTemplates`; and `hostUsers`.
+- Upstream now defaults the webhook container to a restricted security context. This chart already set every one of those fields, so nothing changes.
+- The bundled `DNSEndpoint` and `DNSRecord` CRDs now validate objects at admission. Helm installs CRDs only on a release's first install, so existing releases keep their CRDs. On a new install, a `DNSEndpoint` for `CAA`, `SSHFP`, `HTTPS` or `SVCB` is rejected, because ExternalDNS `v0.24.0` does not know those types. The `crd` source is not enabled by default.
+
+### Dependencies and tooling
+
+- Update `github.com/miekg/dns` to `v1.1.74` (a DNSSEC fix; the webhook uses the package only to parse `SVCB`, `HTTPS` and `CAA` values) and the other `golang.org/x` modules.
+- Run `govulncheck` `v1.11.0` and `azure/setup-helm` `v5.1.0` in CI and release.
+- This release supersedes Dependabot PRs #35 to #39. Each failed CI because `govulncheck` blocked on Go `1.27.3`, and #35's `golang:1.27.4` and distroless digest were already out of date.
+
 ## 0.7.2
 
 ### Security

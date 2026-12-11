@@ -2,8 +2,8 @@ apiVersion: v2
 name: external-dns-porkbun-webhook
 description: ExternalDNS with the Porkbun webhook installed as a secure same-Pod sidecar
 type: application
-version: 0.7.2
-appVersion: "0.7.2"
+version: 0.8.0
+appVersion: "0.8.0"
 kubeVersion: ">=1.24.0-0"
 keywords:
   - external-dns
@@ -36,14 +36,18 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: Rebuilt the webhook on golang.org/x/net v0.62.0, clearing CVE-2026-78661 and CVE-2026-97045 (no severity assigned) from the 0.7.1 image; both are in golang.org/x/net/html, which the webhook does not link
+      description: Rebuilt the webhook on Go 1.27.5, golang.org/x/net v0.65.0 and a current distroless base, clearing the 9 fixable findings in the 0.7.2 image (CVE-2026-97054 MEDIUM, and 8 with no severity assigned); the 0.8.0 image has no findings
     - kind: security
-      description: The bundled ExternalDNS v0.24.0 controller is unchanged and is still the newest upstream release; it now reports 7 findings, none with a severity assigned, including the same two golang.org/x/net findings
+      description: The bundled ExternalDNS v0.24.0 controller is unchanged and still the newest upstream release; its image now reports CVE-2026-78661 (HIGH) in golang.org/x/net, which sets this package's grade until upstream publishes a rebuild
+    - kind: changed
+      description: Moved the dependency to the official ExternalDNS chart 1.24.0, which adds the eventsEmit, fqdnTemplates and hostUsers values and admission validation in its CRDs for new installs
+    - kind: changed
+      description: Updated github.com/miekg/dns to v1.1.74 and the golang.org/x modules
   artifacthub.io/images: |
     - name: external-dns
       image: registry.k8s.io/external-dns/external-dns:v0.24.0
     - name: porkbun-webhook
-      image: ghcr.io/mattgmoser/external-dns-porkbun-webhook:0.7.2
+      image: ghcr.io/mattgmoser/external-dns-porkbun-webhook:0.8.0
       platforms:
         - linux/amd64
         - linux/arm64
