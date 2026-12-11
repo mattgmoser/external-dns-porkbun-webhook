@@ -161,14 +161,14 @@ release.
 
 ### Upgrading to chart 0.8.0
 
-Chart `0.8.0` moves the dependency to the official ExternalDNS chart `1.24.0`, the first official chart whose appVersion is `0.24.0`. The bundled controller is unchanged: it is the same `v0.24.0` image, pinned by the same digest. With this chart's defaults the rendered manifests differ from `0.7.2` only in the webhook image tag and in the `helm.sh/chart` and `app.kubernetes.io/version` labels, which now read `external-dns-1.24.0` and `0.24.0`. Pass your values file explicitly rather than using `--reuse-values`, for the reason given in [Upgrading to ExternalDNS v0.22.0](#upgrading-to-externaldns-v0220).
+Chart `0.8.0` moves the dependency to the official ExternalDNS chart `1.24.0`, the first official chart whose appVersion is `0.24.0`. The bundled controller is unchanged: it is the same `v0.24.0` image, pinned by the same digest. With this chart's defaults the rendered manifests differ from `0.7.2` only in the webhook image tag and in the `helm.sh/chart` and `app.kubernetes.io/version` labels, which now read `external-dns-1.24.0` and `0.24.0`. If you keep a values file exported from an earlier release, set `external-dns.provider.webhook.image.tag` to `"0.8.0"` in it; otherwise the upgrade keeps running the `0.7.2` webhook image. The controller tag and digest are unchanged. Pass your values file explicitly rather than using `--reuse-values`, for the reason given in [Upgrading to ExternalDNS v0.22.0](#upgrading-to-externaldns-v0220).
 
 - Chart `1.24.0` adds three values, which you can set under `external-dns`:
-  - `eventsEmit` sets `--events-emit` and grants the `events.k8s.io` `create` permission it needs. Previously this took both `extraArgs` and `rbac.additionalPermissions`. Valid entries are `RecordReady`, `RecordDeleted` and `RecordError`.
-  - `fqdnTemplates` sets `--fqdn-template`.
-  - `hostUsers` sets the Pod's `hostUsers` field. Set it to `false` to run the Pod in its own user namespace.
+  - `eventsEmit` sets `--events-emit` and, when the chart creates RBAC (`rbac.create`, the default), grants the `events.k8s.io` `create` permission it needs. Previously this took both `extraArgs` and `rbac.additionalPermissions`; when you move to `eventsEmit`, remove the old `extraArgs.events-emit` entry. Valid entries are `RecordReady`, `RecordDeleted` and `RecordError`.
+  - `fqdnTemplates` sets `--fqdn-template`. The chart writes each entry into the Deployment unquoted, so keep each template on one line; a multi-line YAML string fails to render.
+  - `hostUsers` sets the Pod's `hostUsers` field. Set it to `false` to run the Pod in its own user namespace. That needs Kubernetes 1.30 or newer with user namespaces enabled (the default from 1.33), and a node kernel that supports ID-mapped mounts for the projected token volume.
 - The upstream default for `provider.webhook.securityContext` is now restricted. This chart already set every one of those fields, so the webhook container's security context is unchanged.
-- The bundled `DNSEndpoint` and `DNSRecord` CRDs now validate objects at admission. Helm installs CRDs only on a release's first install and never upgrades them, so this affects new installs, or clusters where you apply the CRDs yourself. The new schema admits only the record types ExternalDNS `v0.24.0` knows: `A`, `AAAA`, `CNAME`, `DNAME`, `MX`, `NAPTR`, `NS`, `PTR`, `SRV`, `TLSA` and `TXT`. A `DNSEndpoint` for `CAA`, `SSHFP`, `HTTPS` or `SVCB` is rejected, although the webhook can still read and write those types. The `crd` source is not enabled by default.
+- The bundled `DNSEndpoint` and `DNSRecord` CRDs now validate objects at admission. CRDs are cluster-wide, and Helm creates them only when they do not already exist and never upgrades them, so what applies is whichever schema is installed in the cluster: these arrive with a release's first install in a cluster without them, or when you apply them yourself. That schema admits only the record types ExternalDNS `v0.24.0` knows: `A`, `AAAA`, `CNAME`, `DNAME`, `MX`, `NAPTR`, `NS`, `PTR`, `SRV`, `TLSA` and `TXT`. A `DNSEndpoint` (`crd` source) or `DNSRecord` (`registry: crd`) for `CAA`, `SSHFP`, `HTTPS` or `SVCB` is then rejected, although the webhook can still read and write those types. This chart's defaults use neither the `crd` source nor the `crd` registry.
 
 ### Upgrading to ExternalDNS v0.24.0
 
@@ -258,7 +258,7 @@ The bundled official ExternalDNS chart can add the webhook endpoint to its `Serv
 
 ## Development
 
-Requires Go 1.27.3 or newer, because `sigs.k8s.io/external-dns` v0.24.0 does. The `go.mod` go directive selects that release, which CI builds and tests with; the Dockerfile builder must name the same version (`scripts/verify-go-version.sh` checks both).
+Requires Go 1.27.5 or newer. `sigs.k8s.io/external-dns` v0.24.0 needs 1.27.3, and this release moves to 1.27.5 for its security fixes. The `go.mod` go directive selects that release, which CI builds and tests with; the Dockerfile builder must name the same version (`scripts/verify-go-version.sh` checks both).
 
 ```sh
 make build            # build local binary

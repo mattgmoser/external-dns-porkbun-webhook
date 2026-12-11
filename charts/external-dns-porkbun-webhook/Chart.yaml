@@ -36,7 +36,7 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: Rebuilt the webhook on Go 1.27.5, golang.org/x/net v0.65.0 and a current distroless base, clearing the 9 fixable findings in the 0.7.2 image (CVE-2026-97054 MEDIUM, and 8 with no severity assigned); the 0.8.0 image has no findings
+      description: Rebuilt the webhook on Go 1.27.5, golang.org/x/net v0.65.0 and a current distroless base, clearing the 9 fixable findings in the 0.7.2 image (CVE-2026-97054 MEDIUM, and 8 with no severity assigned); a pre-tag scan of the 0.8.0 image found no findings
     - kind: security
       description: The bundled ExternalDNS v0.24.0 controller is unchanged and still the newest upstream release; its image now reports CVE-2026-78661 (HIGH) in golang.org/x/net, which sets this package's grade until upstream publishes a rebuild
     - kind: changed
