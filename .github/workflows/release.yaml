@@ -494,40 +494,69 @@ jobs:
           # its assets and only then publish it. An interrupted upload leaves a
           # draft with no tag, which the by-tag lookup below cannot see, so a
           # rerun would publish a second release beside it and leave the draft
-          # behind. Delete drafts of this release first, but only those that
-          # match this attempt; refuse to touch any other.
+          # behind. Validate this release's drafts here, read-only, and delete
+          # them only on this step's success paths, after every other check.
+          # A draft is ours only if chart-releaser made it for this attempt:
+          # created by this workflow's token, named after the tag, carrying the
+          # chart description as its body, targeting the release commit, not a
+          # prerelease, and holding nothing but the chart and its provenance.
+          # Any other draft for this tag stops the step without changes.
           releases_json="$RUNNER_TEMP/chart-releases.json"
           drafts_json="$RUNNER_TEMP/chart-release-drafts.json"
+          chart_description="$(sed -n 's/^description: //p' charts/external-dns-porkbun-webhook/Chart.yaml)"
+          if [[ -z "$chart_description" ]]; then
+            echo 'Could not read the chart description that chart-releaser uses as the release body' >&2
+            exit 1
+          fi
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
           jq --arg tag "$release_tag" \
             '[.[][] | select(.draft == true and .tag_name == $tag)]' \
             "$releases_json" > "$drafts_json"
           draft_count="$(jq 'length' "$drafts_json")"
-          if (( draft_count > 0 )); then
-            invalid_drafts="$(
-              jq \
-                --arg commit "$GITHUB_SHA" \
-                --arg package "$package_name" \
-                --arg provenance "$provenance_name" \
-                '[.[] | select(
-                   .target_commitish != $commit
-                   or .prerelease != false
-                   or ([.assets[] | select(.name != $package and .name != $provenance)] | length) != 0
-                   or ([.assets[] | select(.name == $package)] | length) > 1
-                   or ([.assets[] | select(.name == $provenance)] | length) > 1
-                 )] | length' \
-                "$drafts_json"
-            )"
-            if (( invalid_drafts != 0 )); then
-              echo "${invalid_drafts} draft release(s) for ${release_tag} do not match this release attempt; refusing to modify them" >&2
-              exit 1
+          invalid_drafts="$(
+            jq \
+              --arg tag "$release_tag" \
+              --arg commit "$GITHUB_SHA" \
+              --arg body "$chart_description" \
+              --arg package "$package_name" \
+              --arg provenance "$provenance_name" \
+              '[.[] | select(
+                 .author.login != "github-actions[bot]"
+                 or .name != $tag
+                 or .body != $body
+                 or .target_commitish != $commit
+                 or .prerelease != false
+                 or ([.assets[] | select(.name != $package and .name != $provenance)] | length) != 0
+                 or ([.assets[] | select(.name == $package)] | length) > 1
+                 or ([.assets[] | select(.name == $provenance)] | length) > 1
+               )] | length' \
+              "$drafts_json"
+          )"
+          if (( invalid_drafts != 0 )); then
+            echo "${invalid_drafts} draft release(s) for ${release_tag} were not left by an interrupted chart-releaser upload of this commit; refusing to modify them" >&2
+            exit 1
+          fi
+          draft_ids="$(jq -r '.[].id' "$drafts_json")"
+
+          delete_validated_drafts() {
+            local draft_id draft_state remaining_drafts
+            if (( draft_count == 0 )); then
+              return 0
             fi
             verify_source_tag
-            draft_ids="$(jq -r '.[].id' "$drafts_json")"
             for draft_id in $draft_ids; do
               if [[ ! "$draft_id" =~ ^[0-9]+$ ]]; then
                 echo "Unexpected draft release id: ${draft_id}" >&2
-                exit 1
+                return 1
+              fi
+              # A draft published since the listing keeps its ID, so re-read
+              # it immediately before deleting. The release-chart concurrency
+              # group serializes this workflow; a release published by hand in
+              # the moment between these two calls is not guarded against.
+              draft_state="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" --jq '.draft')"
+              if [[ "$draft_state" != 'true' ]]; then
+                echo "Release ${draft_id} is no longer a draft; refusing to delete it" >&2
+                return 1
               fi
               echo "Deleting validated draft release ${draft_id} for ${release_tag} left by an interrupted upload"
               gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
@@ -540,9 +569,9 @@ jobs:
             )"
             if (( remaining_drafts != 0 )); then
               echo "${remaining_drafts} draft release(s) for ${release_tag} remain after cleanup" >&2
-              exit 1
+              return 1
             fi
-          fi
+          }
 
           status="$(
             curl --silent --show-error \
@@ -578,6 +607,7 @@ jobs:
               fi
               echo 'No existing chart release or chart tag to reconcile'
             fi
+            delete_validated_drafts
             exit 0
           fi
           if [[ "$status" != '200' ]]; then
@@ -622,6 +652,7 @@ jobs:
           fi
           if (( package_count == 1 && provenance_count == 1 && asset_count == 2 )); then
             echo 'Existing chart release is complete'
+            delete_validated_drafts
             exit 0
           fi
           if (( asset_count > 1 )); then
@@ -645,6 +676,7 @@ jobs:
               exit 1
             fi
           fi
+          delete_validated_drafts
 
       - name: Upload chart to GitHub releases
         env:
