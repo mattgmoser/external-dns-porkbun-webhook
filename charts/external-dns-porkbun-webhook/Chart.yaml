@@ -40,7 +40,7 @@ annotations:
     - kind: security
       description: The bundled ExternalDNS v0.24.0 controller is unchanged and still the newest upstream release; its image now reports CVE-2026-78661 (HIGH) in golang.org/x/net, which sets this package's grade until upstream publishes a rebuild
     - kind: changed
-      description: Moved the dependency to the official ExternalDNS chart 1.24.0, which adds the eventsEmit, fqdnTemplates and hostUsers values and admission validation in its CRDs for new installs
+      description: Moved the dependency to the official ExternalDNS chart 1.24.0, which adds the eventsEmit, fqdnTemplates and hostUsers values and admission validation in its CRDs wherever those CRD schemas are installed
     - kind: changed
       description: Updated github.com/miekg/dns to v1.1.74 and the golang.org/x modules
   artifacthub.io/images: |
