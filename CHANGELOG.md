@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Build and release tooling
+
+- Run Trivy `v0.77.0`, Helm `v3.22.2`, golangci-lint `v2.16.0` and chart-releaser `1.10.1` in CI, release and the daily security scan. On the same inputs and vulnerability database, Trivy `v0.77.0` reports exactly what `v0.72.0` did: the release gate still rejects the published `0.7.2` image with its 9 fixable findings on every architecture, still passes `0.8.0` with none, and the bundled controller check still reports the same 17 findings.
+- golangci-lint `v2.15.0` moved to errcheck `v1.30.0`, which reports an error received from a channel and then discarded. Two tests did that; they now check the value.
+- chart-releaser `1.9.0` and later create a GitHub release as a draft, upload its assets and only then publish it. An interrupted upload now leaves a draft with no tag instead of a published release with missing assets, and the by-tag lookup cannot see drafts. The release workflow's reconcile step now also finds this release's drafts and, once every other check has passed, deletes them before a rerun. It deletes a draft only if chart-releaser left it for this attempt: created by the workflow's token, named after the tag with the chart description as its body, targeting the release commit, not a prerelease, and holding nothing but the chart and its provenance. Any other draft for the tag stops the step without changes. Each draft is re-read and re-checked just before deletion; a draft someone changes by hand in that moment is not guarded against. A partial published release is now deleted by its validated ID rather than by tag name, which the GitHub CLI can resolve to a same-named draft.
+- Pin chart-releaser's archive SHA-256 in the release workflow instead of trusting `checksums.txt` from the same release, and escape the version in the release workflow's changelog check, which treated `.` as any character.
+
 ## 0.8.0
 
 ### Security
