@@ -269,7 +269,10 @@ func TestRunStopsCleanlyWhenContextIsCanceled(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Run after cleanup cancellation: %v", err)
+			}
 		default:
 		}
 	})

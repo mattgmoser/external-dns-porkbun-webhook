@@ -141,7 +141,7 @@ jobs:
       - name: Install Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
-          version: v0.72.0
+          version: v0.77.0
           cache: true
       - name: Scan latest immutable release image
         env:
@@ -173,7 +173,7 @@ jobs:
       - name: Install Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
-          version: v0.72.0
+          version: v0.77.0
           cache: true
       # Check the pins the latest release shipped, not main's, with the
       # scripts from this checkout.

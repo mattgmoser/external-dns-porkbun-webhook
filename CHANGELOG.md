@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Build and release tooling
+
+- Run Trivy `v0.77.0`, Helm `v3.22.2`, golangci-lint `v2.16.0` and chart-releaser `1.10.1` in CI, release and the daily security scan. On the same inputs and vulnerability database, Trivy `v0.77.0` reports exactly what `v0.72.0` did: the release gate still rejects the published `0.7.2` image with its 9 fixable findings on every architecture, still passes `0.8.0` with none, and the bundled controller check still reports the same 17 findings.
+- golangci-lint `v2.15.0` moved to errcheck `v1.30.0`, which reports an error received from a channel and then discarded. Two tests did that; they now check the value.
+- chart-releaser `1.9.0` and later create a GitHub release as a draft, upload its assets and only then publish it. An interrupted upload now leaves a draft with no tag instead of a published release with missing assets, so the release workflow's reconcile step no longer sees it. A rerun should then create a fresh release beside the draft; this path is untested. Delete any leftover draft by hand.
+
 ## 0.8.0
 
 ### Security

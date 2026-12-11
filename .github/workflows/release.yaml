@@ -50,7 +50,7 @@ jobs:
       - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.14.0
+          version: v2.16.0
           args: --timeout=5m
       - name: Test
         run: go test -race ./...
@@ -62,14 +62,14 @@ jobs:
       - name: Install Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
-          version: v0.72.0
+          version: v0.77.0
           cache: true
       - name: Scan compiled webhook binary
         run: scripts/verify-binary-vulnerabilities.sh "$RUNNER_TEMP/trivy-binary.json"
       - name: Install Helm
         uses: azure/setup-helm@v5.1.0
         with:
-          version: v3.21.3
+          version: v3.22.2
       - name: Verify supported Helm configurations and packaged chart
         run: make helm-check
       - name: Verify release versions
@@ -272,7 +272,7 @@ jobs:
       - name: Install Trivy
         uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
-          version: v0.72.0
+          version: v0.77.0
           cache: true
       - name: Scan immutable release image
         env:
@@ -337,7 +337,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@v5.1.0
         with:
-          version: v3.21.3
+          version: v3.22.2
 
       # First-release bootstrap: chart-releaser pushes packaged charts to a
       # gh-pages branch. On a freshly cloned/forked repo that branch doesn't
@@ -444,7 +444,7 @@ jobs:
       # Install the chart-releaser CLI directly and verify the release checksum.
       - name: Install chart-releaser
         run: |
-          CR_VERSION=1.8.1
+          CR_VERSION=1.10.1
           archive="chart-releaser_${CR_VERSION}_linux_amd64.tar.gz"
           base_url="https://github.com/helm/chart-releaser/releases/download/v${CR_VERSION}"
           cd "$RUNNER_TEMP"
