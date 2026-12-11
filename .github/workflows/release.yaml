@@ -508,30 +508,43 @@ jobs:
             echo 'Could not read the chart description that chart-releaser uses as the release body' >&2
             exit 1
           fi
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
-          jq --arg tag "$release_tag" \
-            '[.[][] | select(.draft == true and .tag_name == $tag)]' \
-            "$releases_json" > "$drafts_json"
+          # jq definition shared by the listing and the re-read before deletion.
+          # The description in Chart.yaml is unquoted plain text, so reading it
+          # with sed matches the body chart-releaser writes; if that ever stops
+          # being true, valid drafts are refused and the step fails unchanged.
+          # shellcheck disable=SC2016 # $tag and friends are jq variables.
+          ours='def ours: .draft == true
+            and .tag_name == $tag
+            and .author.login == "github-actions[bot]"
+            and .name == $tag
+            and .body == $body
+            and .target_commitish == $commit
+            and .prerelease == false
+            and ([.assets[] | select(.name != $package and .name != $provenance)] | length) == 0
+            and ([.assets[] | select(.name == $package)] | length) <= 1
+            and ([.assets[] | select(.name == $provenance)] | length) <= 1;'
+          ours_args=(
+            --arg tag "$release_tag"
+            --arg commit "$GITHUB_SHA"
+            --arg body "$chart_description"
+            --arg package "$package_name"
+            --arg provenance "$provenance_name"
+          )
+          # --paginate --slurp yields one array per page, and at least one page
+          # even when there are no releases; anything else is not a listing.
+          list_drafts() {
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
+            if ! jq -e 'type == "array" and length >= 1 and all(.[]; type == "array")' "$releases_json" >/dev/null; then
+              echo 'GitHub returned an unexpected release listing' >&2
+              return 1
+            fi
+            jq --arg tag "$release_tag" \
+              '[.[][] | select(.draft == true and .tag_name == $tag)]' \
+              "$releases_json" > "$drafts_json"
+          }
+          list_drafts
           draft_count="$(jq 'length' "$drafts_json")"
-          invalid_drafts="$(
-            jq \
-              --arg tag "$release_tag" \
-              --arg commit "$GITHUB_SHA" \
-              --arg body "$chart_description" \
-              --arg package "$package_name" \
-              --arg provenance "$provenance_name" \
-              '[.[] | select(
-                 .author.login != "github-actions[bot]"
-                 or .name != $tag
-                 or .body != $body
-                 or .target_commitish != $commit
-                 or .prerelease != false
-                 or ([.assets[] | select(.name != $package and .name != $provenance)] | length) != 0
-                 or ([.assets[] | select(.name == $package)] | length) > 1
-                 or ([.assets[] | select(.name == $provenance)] | length) > 1
-               )] | length' \
-              "$drafts_json"
-          )"
+          invalid_drafts="$(jq "${ours_args[@]}" "${ours} [.[] | select(ours | not)] | length" "$drafts_json")"
           if (( invalid_drafts != 0 )); then
             echo "${invalid_drafts} draft release(s) for ${release_tag} were not left by an interrupted chart-releaser upload of this commit; refusing to modify them" >&2
             exit 1
@@ -539,7 +552,7 @@ jobs:
           draft_ids="$(jq -r '.[].id' "$drafts_json")"
 
           delete_validated_drafts() {
-            local draft_id draft_state remaining_drafts
+            local draft_id draft_json remaining_drafts
             if (( draft_count == 0 )); then
               return 0
             fi
@@ -549,24 +562,22 @@ jobs:
                 echo "Unexpected draft release id: ${draft_id}" >&2
                 return 1
               fi
-              # A draft published since the listing keeps its ID, so re-read
-              # it immediately before deleting. The release-chart concurrency
-              # group serializes this workflow; a release published by hand in
-              # the moment between these two calls is not guarded against.
-              draft_state="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" --jq '.draft')"
-              if [[ "$draft_state" != 'true' ]]; then
-                echo "Release ${draft_id} is no longer a draft; refusing to delete it" >&2
+              # A draft published or edited since the listing keeps its ID, so
+              # re-read it and re-apply every check immediately before deleting.
+              # The release-chart concurrency group serializes this workflow; a
+              # release changed by hand in the moment between these two calls
+              # is not guarded against.
+              draft_json="$RUNNER_TEMP/chart-release-draft-${draft_id}.json"
+              gh api "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" > "$draft_json"
+              if ! jq -e "${ours_args[@]}" "${ours} ours" "$draft_json" >/dev/null; then
+                echo "Release ${draft_id} changed since it was listed; refusing to delete it" >&2
                 return 1
               fi
               echo "Deleting validated draft release ${draft_id} for ${release_tag} left by an interrupted upload"
               gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
             done
-            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
-            remaining_drafts="$(
-              jq --arg tag "$release_tag" \
-                '[.[][] | select(.draft == true and .tag_name == $tag)] | length' \
-                "$releases_json"
-            )"
+            list_drafts
+            remaining_drafts="$(jq 'length' "$drafts_json")"
             if (( remaining_drafts != 0 )); then
               echo "${remaining_drafts} draft release(s) for ${release_tag} remain after cleanup" >&2
               return 1
@@ -660,12 +671,17 @@ jobs:
             exit 1
           fi
 
-          echo "Deleting validated partial release ${release_tag} so chart-releaser can retry it"
+          # Delete by the validated release ID. `gh release delete <tag>` can
+          # resolve a same-named draft instead of this published release.
+          release_id="$(jq -r '.id' "$release_json")"
+          if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+            echo "Unexpected release id for ${release_tag}: ${release_id}" >&2
+            exit 1
+          fi
+          echo "Deleting validated partial release ${release_tag} (${release_id}) so chart-releaser can retry it"
           verify_source_tag
-          gh release delete "$release_tag" \
-            --repo "$GITHUB_REPOSITORY" \
-            --cleanup-tag \
-            --yes
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${release_tag}"
           if git ls-remote --exit-code --refs origin "refs/tags/${release_tag}" >/dev/null 2>&1; then
             echo "Remote tag ${release_tag} still exists after partial-release cleanup" >&2
             exit 1
