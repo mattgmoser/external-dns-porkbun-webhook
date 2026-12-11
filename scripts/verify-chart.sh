@@ -92,8 +92,8 @@ dependency_chart='external-dns-porkbun-webhook/charts/external-dns/Chart.yaml'
 grep -Fqx "$dependency_chart" <<< "$archive_listing"
 dependency_version=$(tar xOf "$package" "$dependency_chart" | awk '$1 == "version:" {print $2; exit}')
 dependency_app_version=$(tar xOf "$package" "$dependency_chart" | awk '$1 == "appVersion:" {print $2; exit}')
-test "$dependency_version" = '1.23.0'
-test "$dependency_app_version" = '0.23.0'
+test "$dependency_version" = '1.24.0'
+test "$dependency_app_version" = '0.24.0'
 if grep -Fq 'artifacthub-repo.yml' <<< "$archive_listing"; then
   echo 'Artifact Hub repository metadata belongs beside index.yaml, not inside the chart' >&2
   exit 1

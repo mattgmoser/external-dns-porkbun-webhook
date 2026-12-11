@@ -159,6 +159,17 @@ refuses to render if that pin is removed or replaced with a floating tag,
 because a floating tag lets the controller runtime change without a chart
 release.
 
+### Upgrading to chart 0.8.0
+
+Chart `0.8.0` moves the dependency to the official ExternalDNS chart `1.24.0`, the first official chart whose appVersion is `0.24.0`. The bundled controller is unchanged: it is the same `v0.24.0` image, pinned by the same digest. With this chart's defaults the rendered manifests differ from `0.7.2` only in the two image tags and in the `helm.sh/chart` and `app.kubernetes.io/version` labels, which now read `external-dns-1.24.0` and `0.24.0`. Pass your values file explicitly rather than using `--reuse-values`, for the reason given above.
+
+- Chart `1.24.0` adds three values, which you can set under `external-dns`:
+  - `eventsEmit` sets `--events-emit` and grants the `events.k8s.io` `create` permission it needs. Previously this took both `extraArgs` and `rbac.additionalPermissions`. Valid entries are `RecordReady`, `RecordDeleted` and `RecordError`.
+  - `fqdnTemplates` sets `--fqdn-template`.
+  - `hostUsers` sets the Pod's `hostUsers` field. Set it to `false` to run the Pod in its own user namespace.
+- The upstream default for `provider.webhook.securityContext` is now restricted. This chart already set every one of those fields, so the webhook container's security context is unchanged.
+- The bundled `DNSEndpoint` and `DNSRecord` CRDs now validate objects at admission. Helm installs CRDs only on a release's first install and never upgrades them, so this affects new installs, or clusters where you apply the CRDs yourself. The new schema admits only the record types ExternalDNS `v0.24.0` knows: `A`, `AAAA`, `CNAME`, `DNAME`, `MX`, `NAPTR`, `NS`, `PTR`, `SRV`, `TLSA` and `TXT`. A `DNSEndpoint` for `CAA`, `SSHFP`, `HTTPS` or `SVCB` is rejected, although the webhook can still read and write those types. The `crd` source is not enabled by default.
+
 ### Upgrading to ExternalDNS v0.24.0
 
 Chart `0.7.0` moves the bundled controller from ExternalDNS v0.23.0 to v0.24.0, pinned by digest, still on the official chart `1.23.0`: no official chart ships v0.24.0 yet. With this chart's TXT registry and default sources the upgrade needs no values changes beyond the two image tags above. Every argument the chart renders was run through the v0.24.0 binary, and the webhook provider protocol is unchanged.
@@ -166,7 +177,7 @@ Chart `0.7.0` moves the bundled controller from ExternalDNS v0.23.0 to v0.24.0, 
 - v0.24.0 is built with Go 1.27.3. It clears 19 of the 22 fixable findings the v0.23.0 image now carries, including all 5 HIGH findings. Four findings remain: three Debian 12 base advisories (`tzdata`, `ca-certificates`) that upstream has not yet picked up, and one in `golang.org/x/crypto/openpgp` with no fix. None has a severity assigned, so this package's Artifact Hub grade moves from D to unrated rather than to A.
 - Endpoints without targets are now dropped by the controller instead of being sent to the provider ([kubernetes-sigs/external-dns#6752](https://github.com/kubernetes-sigs/external-dns/pull/6752)). The `ingress` and `service` sources never produce them. If you enable `--source=crd`, a `DNSEndpoint` whose targets are emptied previously stopped the controller with `failed to AdjustEndpoints with code 400` and left the record in place; under `policy: sync` it now deletes the record and its ownership TXT. Check `DNSEndpoint` targets, or set `--default-targets`, before upgrading.
 - `--namespace` accepts several values, `$KUBECONFIG` is honoured, and the `DNSEndpoint` CRD is validated at admission. None affects this chart's defaults. The other breaking changes are in sources this chart does not enable: `gateway-tcproute`, `gateway-httproute`, `skipper-routegroup`, and the Scaleway and CoreDNS providers.
-- The rendered `app.kubernetes.io/version` label still comes from the dependency chart and reads `0.23.0`; the running controller is the pinned v0.24.0 image.
+- The rendered `app.kubernetes.io/version` label still comes from the dependency chart and reads `0.23.0`; the running controller is the pinned v0.24.0 image. Chart `0.8.0` moves to the official chart `1.24.0`, which corrects it.
 
 ### Upgrading to ExternalDNS v0.23.0
 

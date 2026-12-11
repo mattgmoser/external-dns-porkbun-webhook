@@ -7,7 +7,7 @@ mutation API binds only to `127.0.0.1:8888`. The Service exposes the separate
 
 Chart `0.4.0` replaces the unsupported standalone topology from earlier
 releases; `0.3.0` is explicitly marked deprecated. It depends on ExternalDNS
-chart `1.23.0`, running the ExternalDNS `0.24.0` controller image pinned by
+chart `1.24.0`, running the ExternalDNS `0.24.0` controller image pinned by
 digest.
 
 ## Prerequisites
@@ -66,7 +66,7 @@ choosing `sync`, which also deletes records no longer desired by Kubernetes.
 All provider and controller settings are nested under `external-dns` and are
 passed to the upstream chart. Use `helm show values ... --version 0.7.2` as
 shown above for this chart's immutable defaults. The dependency's exact
-[`external-dns` values](https://raw.githubusercontent.com/kubernetes-sigs/external-dns/external-dns-helm-chart-1.23.0/charts/external-dns/values.yaml)
+[`external-dns` values](https://raw.githubusercontent.com/kubernetes-sigs/external-dns/external-dns-helm-chart-1.24.0/charts/external-dns/values.yaml)
 are also version-pinned.
 
 The supplied values isolate the Kubernetes API token to the ExternalDNS
