@@ -131,7 +131,8 @@ jobs:
             echo 'active chart must not be marked deprecated' >&2
             exit 1
           fi
-          grep -Eq "^## ${expected}([[:space:]]|$)" CHANGELOG.md
+          expected_re="${expected//./\\.}"
+          grep -Eq "^## ${expected_re}([[:space:]]|$)" CHANGELOG.md
 
   build-image:
     runs-on: ubuntu-latest
@@ -441,16 +442,17 @@ jobs:
             --namespace external-dns \
             --values "$test_values" >/dev/null
 
-      # Install the chart-releaser CLI directly and verify the release checksum.
+      # Install the chart-releaser CLI directly. Pin the archive's SHA-256 here
+      # rather than trusting checksums.txt from the same mutable release.
       - name: Install chart-releaser
         run: |
           CR_VERSION=1.10.1
+          CR_SHA256=ce46baf9975d10193b7070b2b7406750c3f664181e36df3f3bbb4a00be40dc1b
           archive="chart-releaser_${CR_VERSION}_linux_amd64.tar.gz"
           base_url="https://github.com/helm/chart-releaser/releases/download/v${CR_VERSION}"
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --output "$archive" "$base_url/$archive"
-          curl --fail --silent --show-error --location --output checksums.txt "$base_url/checksums.txt"
-          grep "  ${archive}$" checksums.txt | sha256sum --check -
+          printf '%s  %s\n' "$CR_SHA256" "$archive" | sha256sum --check -
           tar xzf "$archive" cr
           sudo install cr /usr/local/bin/cr
           cr version
@@ -458,6 +460,7 @@ jobs:
       - name: Reconcile an interrupted chart release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           verify_source_tag() {
             source_ref="refs/tags/${GITHUB_REF_NAME}"
@@ -486,6 +489,60 @@ jobs:
           package_name="${release_tag}.tgz"
           provenance_name="${package_name}.prov"
           release_json="$RUNNER_TEMP/existing-chart-release.json"
+
+          # chart-releaser 1.9.0 and later create the release as a draft, upload
+          # its assets and only then publish it. An interrupted upload leaves a
+          # draft with no tag, which the by-tag lookup below cannot see, so a
+          # rerun would publish a second release beside it and leave the draft
+          # behind. Delete drafts of this release first, but only those that
+          # match this attempt; refuse to touch any other.
+          releases_json="$RUNNER_TEMP/chart-releases.json"
+          drafts_json="$RUNNER_TEMP/chart-release-drafts.json"
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
+          jq --arg tag "$release_tag" \
+            '[.[][] | select(.draft == true and .tag_name == $tag)]' \
+            "$releases_json" > "$drafts_json"
+          draft_count="$(jq 'length' "$drafts_json")"
+          if (( draft_count > 0 )); then
+            invalid_drafts="$(
+              jq \
+                --arg commit "$GITHUB_SHA" \
+                --arg package "$package_name" \
+                --arg provenance "$provenance_name" \
+                '[.[] | select(
+                   .target_commitish != $commit
+                   or .prerelease != false
+                   or ([.assets[] | select(.name != $package and .name != $provenance)] | length) != 0
+                   or ([.assets[] | select(.name == $package)] | length) > 1
+                   or ([.assets[] | select(.name == $provenance)] | length) > 1
+                 )] | length' \
+                "$drafts_json"
+            )"
+            if (( invalid_drafts != 0 )); then
+              echo "${invalid_drafts} draft release(s) for ${release_tag} do not match this release attempt; refusing to modify them" >&2
+              exit 1
+            fi
+            verify_source_tag
+            draft_ids="$(jq -r '.[].id' "$drafts_json")"
+            for draft_id in $draft_ids; do
+              if [[ ! "$draft_id" =~ ^[0-9]+$ ]]; then
+                echo "Unexpected draft release id: ${draft_id}" >&2
+                exit 1
+              fi
+              echo "Deleting validated draft release ${draft_id} for ${release_tag} left by an interrupted upload"
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
+            done
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$releases_json"
+            remaining_drafts="$(
+              jq --arg tag "$release_tag" \
+                '[.[][] | select(.draft == true and .tag_name == $tag)] | length' \
+                "$releases_json"
+            )"
+            if (( remaining_drafts != 0 )); then
+              echo "${remaining_drafts} draft release(s) for ${release_tag} remain after cleanup" >&2
+              exit 1
+            fi
+          fi
 
           status="$(
             curl --silent --show-error \
