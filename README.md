@@ -129,7 +129,7 @@ The webhook handles each DNS name by itself. It leaves a name exactly as it is, 
 
 - an endpoint for it is invalid, for example a malformed hostname, one in Unicode instead of punycode, a CNAME with two targets or a `set-identifier` annotation, or the cluster asks for nothing but a record type Porkbun does not have;
 - Porkbun refuses one of its records, for example a CNAME beside a TXT record. In a zone that has reached Porkbun's limit of 2,500 records, that includes every new record, and a change of record type, which needs one more record for a moment;
-- its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state;
+- its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state. The webhook checks this right before it starts to write a batch, so a change that someone makes while a long batch is running can still be overwritten;
 - two ownership records name different owners for it;
 - it is new, but another owner's ownership record is already there, often one left by a cluster that no longer exists. ExternalDNS would create the name without an ownership record of its own and never update or delete it. If nothing uses that `TXT` record any more, delete it;
 - Porkbun gave no clear answer to the last change, for example because of a timeout. The name waits for up to two minutes, until it is clear whether the change took effect;
