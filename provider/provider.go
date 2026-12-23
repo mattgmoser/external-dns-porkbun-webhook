@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -60,7 +61,8 @@ type Provider struct {
 	operation opLock
 	cache     *recordCache
 	view      zoneView              // the zone as Records last returned it; nil once a batch has used it
-	leftovers map[string][]leftover // unfinished ownership work, by the name of its batch
+	unsettled map[string]*unsettled // names a failed write has left open, by the name of their batch
+	lastWrite write                 // the latest request that changes the zone
 
 	rejectedMu sync.Mutex
 	rejected   map[string]error // names the latest AdjustEndpoints could not represent
@@ -134,7 +136,7 @@ func New(cfg Config) (*Provider, error) {
 		settleTime:   defaultSettleTime,
 		operation:    make(opLock, 1),
 		cache:        newRecordCache(cfg.CacheTTL),
-		leftovers:    make(map[string][]leftover),
+		unsettled:    make(map[string]*unsettled),
 	}
 	p.client = porkbun.New(cfg.APIKey, cfg.SecretAPIKey,
 		porkbun.WithWarningHandler(p.logPorkbunWarnings),
@@ -205,12 +207,18 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 	}
 	defer p.operation.unlock()
 
-	if len(p.leftovers) > 0 {
-		idx, err := p.freshIndex(ctx)
+	if len(p.unsettled) > 0 {
+		zone, err := p.freshIndex(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if err := p.resolveLeftovers(ctx, &idx, sortedMapKeys(p.leftovers)...); err != nil {
+		// ExternalDNS does not wait forever for this answer. The random order of
+		// the names gives each of them its turn, even if Porkbun keeps refusing
+		// others.
+		cleanupCtx, cancel := context.WithTimeout(ctx, settleTimeout)
+		err = p.resolve(cleanupCtx, &zone, slices.Collect(maps.Keys(p.unsettled))...)
+		cancel()
+		if err != nil {
 			// The names concerned stay held, so no other name has to wait.
 			log.WithError(err).Warn("an earlier change could not be settled yet")
 		}
@@ -360,6 +368,9 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 		}
 		nameCtx, done := outlive(ctx, finishTime)
 		err := p.applyName(nameCtx, batch, &idx)
+		if err != nil {
+			err = p.settle(nameCtx, batch, &idx, err)
+		}
 		done()
 		if err == nil {
 			continue
@@ -382,15 +393,17 @@ func outlive(parent context.Context, extra time.Duration) (context.Context, cont
 // checkZone compares the plan for one name with the zone as it is now, before
 // anything is written.
 func (p *Provider) checkZone(changes *plan.Changes, seen, now zoneView, idx *index) error {
-	if seen != nil {
-		if err := seen.unchanged(now, changes); err != nil {
+	if seen == nil { // ExternalDNS did not read the zone since the last batch
+		if err := idx.checkClaims(changes); err != nil {
 			return err
 		}
+	} else if err := seen.unchanged(now, changes); err != nil {
+		return err
 	}
 	if err := idx.checkReadable(changes); err != nil {
 		return err
 	}
-	if err := idx.checkOwner(changes.Create); err != nil {
+	if err := idx.checkOwner(changes); err != nil {
 		return err
 	}
 	return p.checkCNAMEConflict(changes, idx)
@@ -431,11 +444,6 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 	oldPrimaries, oldOwnership := splitOwnership(batch.changes.Delete)
 	newPrimaries, newOwnership := splitOwnership(batch.changes.Create)
 
-	var work []leftover
-	fail := func(what string, ep *endpoint.Endpoint, err error) error {
-		return fmt.Errorf("%s %s/%s: %w", what, ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
-	}
-
 	sort.SliceStable(oldPrimaries, func(i, j int) bool {
 		return oldPrimaries[i].RecordType != endpoint.RecordTypeA && oldPrimaries[j].RecordType == endpoint.RecordTypeA
 	})
@@ -447,22 +455,19 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 	}
 
 	for _, ep := range newOwnership {
-		if err := p.createOwnership(ctx, ep, batch, idx, &work); err != nil {
-			return fail("create", ep, err)
+		if err := p.writeOwnership(ctx, ep, nil, idx); err != nil {
+			return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, err)
 		}
-	}
-	for _, ep := range oldOwnership {
-		work = append(work, leftover{ownership: ep, protected: idx.protectedSet(ep, batch.changes.Delete), existed: true})
 	}
 	for _, ep := range newPrimaries {
 		for _, target := range ep.Targets {
 			in, err := p.recordInput(ep, target)
 			if err != nil {
-				return fail("replace the records of", ep, err)
+				return fmt.Errorf("replace the records of %s/%s: %w", ep.DNSName, ep.RecordType, err)
 			}
 			for in.Type == endpoint.RecordTypeCNAME && len(obsolete) > 1 {
 				if err := p.deleteIndexedRecord(ctx, idx, obsolete[0], "delete-on-type-change"); err != nil {
-					return fail("make room for", ep, err)
+					return fmt.Errorf("make room for %s/%s: %w", ep.DNSName, ep.RecordType, err)
 				}
 				obsolete = obsolete[1:]
 			}
@@ -473,18 +478,18 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 				err = p.convergeTarget(ctx, ep, target, idx, "create-on-type-change", "edit-on-type-change")
 			}
 			if err != nil {
-				return fail("replace the records of", ep, err)
+				return fmt.Errorf("replace the records of %s/%s: %w", ep.DNSName, ep.RecordType, err)
 			}
 		}
 	}
 	for _, id := range obsolete {
 		if err := p.deleteIndexedRecord(ctx, idx, id, "delete-on-type-change"); err != nil {
-			return fail("finish the change to", newPrimaries[0], err)
+			return fmt.Errorf("finish the change to %s/%s: %w", newPrimaries[0].DNSName, newPrimaries[0].RecordType, err)
 		}
 	}
 	for _, ep := range oldOwnership {
 		if err := p.deleteOwnership(ctx, ep, idx); err != nil {
-			return fail("delete", ep, err)
+			return fmt.Errorf("delete %s/%s: %w", ep.DNSName, ep.RecordType, err)
 		}
 	}
 	return nil
@@ -509,18 +514,11 @@ func (p *Provider) applyDeletes(ctx context.Context, batch *nameBatch, idx *inde
 		return nil
 	}
 	for _, pair := range pairs {
-		work := leftover{
-			ownership: pair.ownership,
-			protected: recordSet{pair.primary.DNSName, pair.primary.RecordType},
-			existed:   true,
-		}
 		if err := p.deleteEndpoint(ctx, pair.primary, idx); err != nil {
-			return fmt.Errorf("delete %s/%s: %w", pair.primary.DNSName, pair.primary.RecordType,
-				p.settle(ctx, batch.name, err, work))
+			return fmt.Errorf("delete %s/%s: %w", pair.primary.DNSName, pair.primary.RecordType, err)
 		}
 		if err := p.deleteOwnership(ctx, pair.ownership, idx); err != nil {
-			return fmt.Errorf("delete %s/%s: %w", pair.ownership.DNSName, pair.ownership.RecordType,
-				p.settle(ctx, batch.name, err, work))
+			return fmt.Errorf("delete %s/%s: %w", pair.ownership.DNSName, pair.ownership.RecordType, err)
 		}
 	}
 	return nil
@@ -529,8 +527,7 @@ func (p *Provider) applyDeletes(ctx context.Context, batch *nameBatch, idx *inde
 // applyUpdates converges one name's existing records. The TXT registry appends
 // ownership updates in the same paired layout as deletes. Each ownership record
 // is converged before its primary, so a failed primary mutation never becomes
-// unowned. An update never takes the last record away, so a failed one leaves
-// nothing to settle unless the record was missing to begin with.
+// unowned.
 func (p *Provider) applyUpdates(ctx context.Context, batch *nameBatch, idx *index) error {
 	updateOld, updateNew := batch.changes.UpdateOld, batch.changes.UpdateNew
 	pairs, paired, err := registryUpdatePairs(updateOld, updateNew)
@@ -546,18 +543,11 @@ func (p *Provider) applyUpdates(ctx context.Context, batch *nameBatch, idx *inde
 		return nil
 	}
 	for _, pair := range pairs {
-		set := recordSet{pair.primaryNew.DNSName, pair.primaryNew.RecordType}
-		var work []leftover
-		if !idx.has(set) {
-			work = []leftover{{ownership: pair.ownershipNew, protected: set}}
-		}
 		if err := p.writeOwnership(ctx, pair.ownershipNew, pair.ownershipOld, idx); err != nil {
-			return fmt.Errorf("update %s/%s: %w", pair.ownershipNew.DNSName, pair.ownershipNew.RecordType,
-				p.settle(ctx, batch.name, err, work...))
+			return fmt.Errorf("update %s/%s: %w", pair.ownershipNew.DNSName, pair.ownershipNew.RecordType, err)
 		}
 		if err := p.updateEndpoint(ctx, pair.primaryOld, pair.primaryNew, idx); err != nil {
-			return fmt.Errorf("update %s/%s: %w", pair.primaryNew.DNSName, pair.primaryNew.RecordType,
-				p.settle(ctx, batch.name, err, work...))
+			return fmt.Errorf("update %s/%s: %w", pair.primaryNew.DNSName, pair.primaryNew.RecordType, err)
 		}
 	}
 	return nil
@@ -566,19 +556,18 @@ func (p *Provider) applyUpdates(ctx context.Context, batch *nameBatch, idx *inde
 // applyCreates creates one name's records. ExternalDNS's TXT registry appends
 // ownership records after the records they protect. They are written first
 // instead, so a record can never exist without its owner. If a later create
-// fails, those that protect nothing are removed again.
+// fails, settle removes those that protect nothing.
 func (p *Provider) applyCreates(ctx context.Context, batch *nameBatch, idx *index) error {
 	primaries, ownership := splitOwnership(batch.changes.Create)
-	var work []leftover
 	for _, ep := range ownership {
-		if err := p.createOwnership(ctx, ep, batch, idx, &work); err != nil {
-			return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
+		if err := p.writeOwnership(ctx, ep, nil, idx); err != nil {
+			return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, err)
 		}
 	}
 	for _, ep := range primaries {
 		for _, target := range ep.Targets {
 			if err := p.convergeTarget(ctx, ep, target, idx, "create", "edit-on-create"); err != nil {
-				return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
+				return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, err)
 			}
 		}
 	}
@@ -743,7 +732,7 @@ func registryUpdatePairs(oldEndpoints, newEndpoints []*endpoint.Endpoint) ([]reg
 // ApplyChanges refuses every change to a remembered name, whatever it is.
 func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
 	rejected := map[string]error{}
-	usable := map[string]bool{}
+	addressed := map[string]bool{} // names with an address that can be published
 	unsupported := map[string]error{}
 	for _, ep := range eps {
 		if ep == nil || !p.Manages(ep.DNSName) {
@@ -762,7 +751,10 @@ func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoi
 		err := p.adjustEndpoint(&adjusted, canonicalDNSName(ep.DNSName))
 		if err == nil {
 			*ep = adjusted
-			usable[key] = true
+			switch ep.RecordType {
+			case endpoint.RecordTypeA, endpoint.RecordTypeAAAA, endpoint.RecordTypeCNAME:
+				addressed[key] = true
+			}
 			continue
 		}
 		log.WithFields(log.Fields{
@@ -776,14 +768,14 @@ func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoi
 		ep.DNSName = plannerName(ep.DNSName)
 		ep.RecordType = strings.ToUpper(strings.TrimSpace(ep.RecordType))
 	}
-	// If a source asks for nothing but unsupported types, the plan for that name
-	// is to delete whatever it has now, and nothing would take its place.
+	// If a source asks for an unsupported type and no address, the plan for that
+	// name may be to delete its address, and nothing would take its place.
 	for name, err := range unsupported {
-		if usable[plannerKey(name)] {
+		if addressed[plannerKey(name)] {
 			continue
 		}
 		if p.logged.first("type " + name + " " + err.Error()) {
-			log.WithField("name", name).WithError(err).Warn("no endpoint for this name can be published at Porkbun; it will be left as it is")
+			log.WithField("name", name).WithError(err).Warn("this name asks for a record type that Porkbun does not have, and for no address; it will be left as it is")
 		}
 		for _, spelling := range spellings(name) {
 			rejected[spelling] = err
@@ -878,6 +870,7 @@ func (p *Provider) convergeTarget(
 		if p.dryRun {
 			return idx.replace(dryRunRecordID(ep, target), ep.DNSName, in)
 		}
+		p.lastWrite = write{key: recordKey{ep.DNSName, ep.RecordType, target}}
 		id, err := p.client.Create(ctx, p.domain, in)
 		if err != nil {
 			return err
@@ -949,6 +942,7 @@ func (p *Provider) deleteEndpoint(ctx context.Context, ep *endpoint.Endpoint, id
 				"dry_run": p.dryRun,
 			}).Info("apply")
 			if !p.dryRun {
+				p.lastWrite = write{id: id}
 				if err := p.client.Delete(ctx, p.domain, id); err != nil {
 					return err
 				}
@@ -973,6 +967,7 @@ func (p *Provider) deleteIndexedRecord(ctx context.Context, idx *index, id, acti
 		"target": target, "id": id, "dry_run": p.dryRun,
 	}).Info("apply")
 	if !p.dryRun {
+		p.lastWrite = write{id: id}
 		if err := p.client.Delete(ctx, p.domain, id); err != nil {
 			return err
 		}
@@ -1038,6 +1033,7 @@ func (p *Provider) replaceRecord(ctx context.Context, ep *endpoint.Endpoint, tar
 		"target": target, "id": id, "ttl": in.TTL, "dry_run": p.dryRun,
 	}).Info("apply")
 	if !p.dryRun {
+		p.lastWrite = write{id: id, key: recordKey{ep.DNSName, ep.RecordType, target}}
 		if err := p.client.Edit(ctx, p.domain, id, in); err != nil {
 			return err
 		}
@@ -1207,6 +1203,11 @@ func (p *Provider) checkCNAMEConflict(changes *plan.Changes, idx *index) error {
 		if foreign, ok := idx.foreign[ep.DNSName]; ok && in.Type == endpoint.RecordTypeCNAME {
 			return validationErrorf("%s cannot have a CNAME record beside its %s record", ep.DNSName, foreign)
 		}
+		for set := range idx.unreadable {
+			if set.name == ep.DNSName && in.Type == endpoint.RecordTypeCNAME {
+				return validationErrorf("%s cannot have a CNAME record beside its %s record, which this provider cannot read", ep.DNSName, set.recType)
+			}
+		}
 		for id := range idx.byName[ep.DNSName] {
 			if _, ok := settled[id]; ok {
 				continue
@@ -1234,20 +1235,22 @@ func (i *index) checkReadable(changes *plan.Changes) error {
 // zoneView describes the records of every DNS name in the zone, to tell whether
 // a name has changed between two reads. It covers all record types, managed or
 // not. TTLs are left out: a plan does no harm if only those have changed.
-type zoneView map[string]string
+type zoneView map[string][]string
 
 func viewOf(records []porkbun.Record) zoneView {
-	lines := map[string][]string{}
+	lines := zoneView{}
 	for _, r := range records {
 		name := canonicalDNSName(r.Name)
-		lines[name] = append(lines[name], strings.Join(strings.Fields(strings.Join([]string{r.Type, r.Prio, r.Content}, " ")), " "))
+		line := r.Type + " " + r.Content
+		if r.Prio != "" && r.Prio != "0" {
+			line = r.Type + " " + r.Prio + " " + r.Content
+		}
+		lines[name] = append(lines[name], line)
 	}
-	view := make(zoneView, len(lines))
-	for name, of := range lines {
+	for _, of := range lines {
 		sort.Strings(of)
-		view[name] = strings.Join(of, "; ")
 	}
-	return view
+	return lines
 }
 
 // unchanged returns an error if a name in the plan, or one of its ownership
@@ -1261,16 +1264,19 @@ func viewOf(records []porkbun.Record) zoneView {
 // that would close that gap.
 func (v zoneView) unchanged(now zoneView, changes *plan.Changes) error {
 	for _, ep := range allEndpoints(changes) {
-		if before, after := v[ep.DNSName], now[ep.DNSName]; before != after {
-			return fmt.Errorf("%s changed after ExternalDNS read it, from [%s] to [%s]", ep.DNSName, before, after)
+		if before, after := v[ep.DNSName], now[ep.DNSName]; !slices.Equal(before, after) {
+			return fmt.Errorf("%s changed after ExternalDNS read it, from %q to %q", ep.DNSName, before, after)
 		}
 	}
 	// ExternalDNS leaves the ownership record out of a create if there is one
-	// already. If any is gone by now, it may be the one this record needs.
+	// already. If any TXT record is gone by now, it may be the one this record
+	// needs. An encrypted one does not even look like it.
 	if primaries, ownership := splitOwnership(changes.Create); len(ownership) < len(primaries) {
 		for name, before := range v {
-			if now[name] == "" && strings.Contains(before, "heritage=external-dns") {
-				return fmt.Errorf("the ownership record %s has disappeared since ExternalDNS read it", name)
+			for _, line := range before {
+				if strings.HasPrefix(line, "TXT ") && !slices.Contains(now[name], line) {
+					return fmt.Errorf("the TXT record %s, which may be its ownership record, has changed since ExternalDNS read it", name)
+				}
 			}
 		}
 	}

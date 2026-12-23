@@ -276,6 +276,10 @@ external-dns:
   extraArgs: null
 YAML
 rejects 'must be a map' --set-json 'external-dns.extraArgs=["--webhook-provider-url=http://127.0.0.1:8888"]' < "$none"
+# A key that is not a plain flag name still renders as a flag.
+for key in 'dry-run ' 'dry-run=true' 'dry-run # off' '--dry-run' 'txt-cache-interval=1h'; do
+  rejects 'is not the plain name of a flag' --set-json "external-dns.extraArgs={\"webhook-provider-url\":\"http://127.0.0.1:8888\",\"$key\":null}" < "$none"
+done
 
 # ExternalDNS ignores its own dry-run flag for webhook providers. A value that
 # cannot be read here may turn it on.
@@ -402,6 +406,8 @@ rejects 'txtSuffix "-edns #1" would reach the controller as "-edns"' \
   --set-string 'external-dns.txtPrefix=' --set-string 'external-dns.txtSuffix=-edns #1' < "$none"
 rejects 'domainFilters "b.ci.example.test #b" would reach the controller as "b.ci.example.test"' \
   --set-string 'external-dns.domainFilters[1]=b.ci.example.test #b' < "$none"
+# ExternalDNS trims domain filters, so spaces around them do no harm.
+accepts --set-string 'external-dns.domainFilters[1]= b.ci.example.test ' < "$none"
 # A leading space does arrive, and is part of the owner in existing records.
 for value in ' team-west' 'team#1:west' '"team" 1'; do
   accepts --set-string "external-dns.txtOwnerId=$value" < "$none"

@@ -37,25 +37,23 @@ var punycode = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.Stri
 var plannerIDNA = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false))
 
 // plannerKey returns the form of a DNS name that ExternalDNS compares. Two names
-// with the same key are one name to its planner. Like ExternalDNS, it uses what
-// the conversion gives even if that reports an error.
-func plannerKey(name string) string {
-	key, _ := plannerIDNA.ToASCII(strings.TrimSpace(name))
-	return strings.TrimSuffix(key, ".")
+// with the same key are one name to its planner.
+func plannerKey(name string) string { return convertName(plannerIDNA, name) }
+
+// convertName uses what a conversion gives even if it reports an error, as
+// ExternalDNS does. It serves to recognize a name, never to write one.
+func convertName(profile *idna.Profile, name string) string {
+	ascii, _ := profile.ToASCII(strings.TrimSpace(name))
+	return strings.TrimSuffix(ascii, ".")
 }
 
 // spellings returns every name in the zone that a source may mean by raw: the
 // name as written, as ExternalDNS compares it, and as today's punycode, which
 // differs from that for a few letters such as the German sharp s.
 func spellings(raw string) []string {
-	names := []string{canonicalDNSName(raw)}
-	if key := plannerKey(raw); !slices.Contains(names, key) {
-		names = append(names, key)
-	}
-	if ascii, err := punycode.ToASCII(names[0]); err == nil && !slices.Contains(names, ascii) {
-		names = append(names, ascii)
-	}
-	return names
+	names := []string{canonicalDNSName(raw), plannerKey(raw), convertName(punycode, raw)}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // canonicalDNSName returns the representation used for endpoint and record

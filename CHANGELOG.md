@@ -36,7 +36,7 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - A zone with an internationalized name could not be used with an explicit `DOMAIN_FILTER`.
 - Whitespace around the API keys, such as the newline that `kubectl create secret --from-file` keeps, is removed.
 - After a 429 the client waits for the time Porkbun asks for, at most five minutes, before any further request, not only before the retry of the same one.
-- A reply from Porkbun without a recognizable status was taken for a refusal. It now counts as no answer.
+- A reply from Porkbun without a recognizable status was taken for a refusal. It now counts as no answer. A zone listing without a list of records was taken for an empty zone.
 
 ### Added
 

@@ -203,7 +203,19 @@ func (r *baseResponse) warningText() []string {
 
 type retrieveResponse struct {
 	baseResponse
-	Records []Record `json:"records"`
+	Records recordList `json:"records"`
+}
+
+// recordList remembers whether the reply had a list at all. Without one it does
+// not say that the zone is empty.
+type recordList struct {
+	records []Record
+	found   bool
+}
+
+func (l *recordList) UnmarshalJSON(data []byte) error {
+	l.found = true
+	return json.Unmarshal(data, &l.records)
 }
 
 // Ping calls /ping to validate credentials. Useful at startup.
@@ -224,7 +236,10 @@ func (c *Client) Retrieve(ctx context.Context, domain string) ([]Record, error) 
 	if err := checkStatus(resp.baseResponse); err != nil {
 		return nil, err
 	}
-	return resp.Records, nil
+	if !resp.Records.found {
+		return nil, errors.New("porkbun api: the reply lists no records, not even an empty list")
+	}
+	return resp.Records.records, nil
 }
 
 // RecordInput is the body of a create/edit-record call.

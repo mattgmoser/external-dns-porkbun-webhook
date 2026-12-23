@@ -357,13 +357,10 @@ func TestPingError(t *testing.T) {
 
 func TestRetrieve(t *testing.T) {
 	c, _ := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		json.NewEncoder(w).Encode(retrieveResponse{
-			baseResponse: baseResponse{Status: "SUCCESS"},
-			Records: []Record{
-				{ID: "1", Name: "foo.example.com", Type: "A", Content: "1.2.3.4", TTL: "300"},
-				{ID: "2", Name: "foo.example.com", Type: "A", Content: "5.6.7.8", TTL: "300"},
-			},
-		})
+		json.NewEncoder(w).Encode(map[string]any{"status": "SUCCESS", "records": []Record{
+			{ID: "1", Name: "foo.example.com", Type: "A", Content: "1.2.3.4", TTL: "300"},
+			{ID: "2", Name: "foo.example.com", Type: "A", Content: "5.6.7.8", TTL: "300"},
+		}})
 	})
 	got, err := c.Retrieve(context.Background(), "example.com")
 	if err != nil {
@@ -545,12 +542,9 @@ func TestTruncated2xxResponseRetriesWithSameIdempotencyKey(t *testing.T) {
 			_, _ = io.WriteString(w, `{"status":"SUCCESS","records":[{"id":"stale","name":"stale.example.com"}`)
 			return
 		}
-		json.NewEncoder(w).Encode(retrieveResponse{
-			baseResponse: baseResponse{Status: "SUCCESS"},
-			Records: []Record{
-				{ID: "fresh", Name: "fresh.example.com", Type: "A", Content: "192.0.2.1", TTL: "300"},
-			},
-		})
+		json.NewEncoder(w).Encode(map[string]any{"status": "SUCCESS", "records": []Record{
+			{ID: "fresh", Name: "fresh.example.com", Type: "A", Content: "192.0.2.1", TTL: "300"},
+		}})
 	})
 
 	records, err := c.Retrieve(context.Background(), "example.com")
@@ -621,11 +615,8 @@ func TestInterrupted2xxResponseDoesNotCommitAttemptState(t *testing.T) {
 	c.maxBackoff = time.Millisecond
 
 	records, err := c.Retrieve(context.Background(), "example.com")
-	if err != nil {
-		t.Fatalf("Retrieve() error = %v", err)
-	}
-	if len(records) != 0 {
-		t.Fatalf("Retrieve() records = %+v, want no stale attempt state", records)
+	if err == nil || len(records) != 0 {
+		t.Fatalf("Retrieve() = %+v, %v; want an error for the missing list and no stale attempt state", records, err)
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("transport received %d calls, want 2", calls.Load())
@@ -985,4 +976,23 @@ func (b *interruptingBody) Close() error { return nil }
 func (b *closeTrackingBody) Close() error {
 	b.closed.Store(true)
 	return nil
+}
+
+// An empty zone is an ordinary answer. A reply that leaves the list out is not:
+// taken for an empty zone, it would make ExternalDNS create everything again.
+func TestRetrieveTellsAnEmptyZoneFromAMissingList(t *testing.T) {
+	for body, ok := range map[string]bool{
+		`{"status":"SUCCESS","records":[]}`:   true,
+		`{"status":"SUCCESS","records":null}`: true,
+		`{"status":"SUCCESS"}`:                false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+		records, err := New("k", "s", WithBaseURL(srv.URL), WithMinGap(0), WithMaxRetries(0)).Retrieve(context.Background(), "example.com")
+		srv.Close()
+		if (err == nil) != ok || len(records) != 0 {
+			t.Errorf("%s: records = %v, error = %v", body, records, err)
+		}
+	}
 }

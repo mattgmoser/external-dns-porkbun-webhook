@@ -10,6 +10,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"sigs.k8s.io/external-dns/endpoint"
+	"sigs.k8s.io/external-dns/plan"
 
 	"github.com/mattgmoser/external-dns-porkbun-webhook/porkbun"
 )
@@ -33,14 +34,37 @@ const (
 	defaultSettleTime = 2 * time.Minute
 )
 
-// leftover is an ownership record that a failed write may have separated from
-// the record it protects.
-type leftover struct {
-	ownership *endpoint.Endpoint // with exactly one target
-	protected recordSet          // the type is empty if it is unclear which one is protected
-	existed   bool               // whether protected was there before the write
-	settled   time.Time          // until then the write may still take effect; zero if its outcome is known
+// write is one request that changes the zone.
+type write struct {
+	id  string    // the record it edits or deletes; empty for a create
+	key recordKey // the record it should lead to; empty for a delete
 }
+
+// landed reports whether the zone shows the result of the request.
+func (w write) landed(zone *index) bool {
+	if w.key == (recordKey{}) {
+		_, exists := zone.keyByID[w.id]
+		return !exists
+	}
+	return len(zone.byKey[w.key]) > 0
+}
+
+// claim is an ownership record and what it is there for.
+type claim struct {
+	ownership *endpoint.Endpoint   // with exactly one target
+	protected recordSet            // the type is empty if it is unclear which one is protected
+	ours      map[string]recordKey // the protected records that ExternalDNS made or took over, by ID
+	void      bool                 // none of ours is left, so the ownership record has to go
+}
+
+// unsettled is what a failed write leaves to be done for one name.
+type unsettled struct {
+	claims []claim
+	write  write     // the request without a clear answer, if there was one
+	until  time.Time // when to stop waiting for its result
+}
+
+func (u *unsettled) waiting() bool { return time.Now().Before(u.until) }
 
 // unclear reports whether a request that failed may still take effect.
 func unclear(err error) bool {
@@ -48,34 +72,39 @@ func unclear(err error) bool {
 	return errors.As(err, &uncertain)
 }
 
-// decided reports whether the outcome of the write is known by now.
-func (l leftover) decided(present bool) bool {
-	return present != l.existed || !time.Now().Before(l.settled)
-}
-
-// settle deals with the ownership records of a name whose write failed because
-// of cause. It removes those whose record is not there, going by a fresh read.
-// What an unclear write may still change stays open, and Records comes back to
-// it. Until that is done, ApplyChanges leaves the name alone.
+// settle puts a name's ownership records in order after a write failed because
+// of cause.
+//
+// After a refusal, idx still tells what the zone holds of ExternalDNS's records.
+// It began as a fresh read and has followed every write since. A new read could
+// only add what someone else has done in the meantime, and a record that a person
+// adds just then must not be mistaken for the one that was refused.
+//
+// After an unclear answer, the zone itself has to show what happened. Until it
+// does, or settleTime has passed, ApplyChanges leaves the name alone, and
+// Records looks again: a request that takes effect only after its name has been
+// changed once more, or removed, would leave a record that nobody owns.
 //
 // The work outlives ctx for a bounded time. It matters most when ctx has just
-// ended because the Pod is stopping: the list of leftovers is only in memory.
-func (p *Provider) settle(ctx context.Context, name string, cause error, work ...leftover) error {
-	if p.dryRun || len(work) == 0 {
+// ended because the Pod is stopping: the list of open names is only in memory.
+func (p *Provider) settle(ctx context.Context, batch *nameBatch, idx *index, cause error) error {
+	if p.dryRun {
 		return cause
 	}
-	if unclear(cause) {
-		for i := range work {
-			work[i].settled = time.Now().Add(p.settleTime)
-		}
-	}
-	p.leftovers[name] = append(p.leftovers[name], work...)
-
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	idx, err := p.freshIndex(ctx)
+
+	open := &unsettled{claims: idx.claims(&batch.changes)}
+	p.unsettled[batch.name] = open
+	var err error
+	if unclear(cause) {
+		open.write, open.until = p.lastWrite, time.Now().Add(p.settleTime)
+		var zone index
+		zone, err = p.freshIndex(ctx)
+		idx = &zone
+	}
 	if err == nil {
-		err = p.resolveLeftovers(ctx, &idx, name)
+		err = p.resolve(ctx, idx, batch.name)
 	}
 	if err != nil {
 		return errors.Join(cause, fmt.Errorf("settle the ownership record: %w", err))
@@ -83,44 +112,44 @@ func (p *Provider) settle(ctx context.Context, name string, cause error, work ..
 	return cause
 }
 
-// resolveLeftovers decides on the leftovers of some names, going by a fresh
-// read. What cannot be decided or done yet stays on the list.
+// resolve finishes names that a failed write has left open. What cannot be
+// decided or done yet stays open.
 //
 // It must only run in Records, before the read that ExternalDNS plans from, and
 // right after a failed write. ExternalDNS does not create an ownership record it
 // has seen, so removing one between its read and its write would let it create
 // the record without an owner.
-func (p *Provider) resolveLeftovers(ctx context.Context, idx *index, names ...string) error {
+func (p *Provider) resolve(ctx context.Context, zone *index, names ...string) error {
 	var failed []error
 	for _, name := range names {
-		var open []leftover
-		for pos, l := range p.leftovers[name] {
-			present := idx.protects(l)
-			if !l.decided(present) {
-				open = append(open, l)
-				continue
-			}
-			if present || len(idx.ownershipIDs(l.ownership)) == 0 {
+		open := p.unsettled[name]
+		if open.waiting() && !open.write.landed(zone) {
+			continue
+		}
+		var left []claim
+		for pos, c := range open.claims {
+			c.void = c.void || !zone.holds(c, open.write)
+			if !c.void || len(zone.ownershipIDs(c.ownership)) == 0 {
 				continue
 			}
 			p.cache.invalidate()
-			err := p.deleteOwnership(ctx, l.ownership, idx)
+			err := p.deleteOwnership(ctx, c.ownership, zone)
 			if err == nil {
 				continue
 			}
-			failed = append(failed, fmt.Errorf("delete %s/%s: %w", l.ownership.DNSName, l.ownership.RecordType, err))
+			left = append(left, c)
+			failed = append(failed, fmt.Errorf("delete %s/%s: %w", c.ownership.DNSName, c.ownership.RecordType, err))
 			if !rejectsOneName(err) {
 				// The next request would fail the same way.
-				p.leftovers[name] = append(open, p.leftovers[name][pos:]...)
+				open.claims = append(left, open.claims[pos+1:]...)
 				return errors.Join(failed...)
 			}
-			open = append(open, l)
 		}
-		if len(open) > 0 {
-			p.leftovers[name] = open
-		} else {
-			delete(p.leftovers, name)
+		if len(left) == 0 {
+			delete(p.unsettled, name)
+			continue
 		}
+		open.claims, open.until = left, time.Time{}
 	}
 	return errors.Join(failed...)
 }
@@ -135,31 +164,19 @@ func (p *Provider) freshIndex(ctx context.Context) (index, error) {
 	return indexRecords(p.scopedRecords(records)), nil
 }
 
-// holdUnsettled holds every name that still has leftovers. A second write on
-// top of one whose outcome is unknown could end in either order.
+// holdUnsettled holds every name that a failed write has left open. A second
+// write on top of one whose outcome is unknown could end in either order.
 func (p *Provider) holdUnsettled(batches []*nameBatch) {
 	for _, batch := range batches {
-		for _, l := range p.leftovers[batch.name] {
-			if time.Now().Before(l.settled) {
-				batch.hold(fmt.Errorf("the last change of this name got no clear answer from Porkbun; waiting until %s to see whether it took effect", l.settled.Format(time.TimeOnly)))
-			} else {
-				batch.hold(fmt.Errorf("the last change of this name failed, and its ownership record %s has yet to be removed", l.ownership.DNSName))
-			}
+		open, found := p.unsettled[batch.name]
+		switch {
+		case !found:
+		case open.waiting():
+			batch.hold(fmt.Errorf("the last change of this name got no clear answer from Porkbun; waiting until %s to see whether it took effect", open.until.Format(time.TimeOnly)))
+		default:
+			batch.hold(errors.New("the last change of this name failed, and its ownership record has yet to be checked or removed"))
 		}
 	}
-}
-
-// createOwnership writes the ownership record of a record that is about to be
-// created. It adds it to work, the list of what has to be settled if a later
-// write fails, unless Porkbun refused it and there is nothing to settle.
-func (p *Provider) createOwnership(ctx context.Context, ep *endpoint.Endpoint, batch *nameBatch, idx *index, work *[]leftover) error {
-	set := idx.protectedSet(ep, batch.changes.Create)
-	l := leftover{ownership: ep, protected: set, existed: idx.has(set)}
-	err := p.writeOwnership(ctx, ep, nil, idx)
-	if err == nil || unclear(err) {
-		*work = append(*work, l)
-	}
-	return err
 }
 
 // writeOwnership leaves exactly one ownership record of this owner at ep's name,
@@ -225,45 +242,100 @@ func (i *index) ownershipIDs(ep *endpoint.Endpoint) []string {
 	return ids
 }
 
-// checkOwner refuses to put an ownership record next to one of another owner.
-// Both controllers would then take the name for theirs.
-func (i *index) checkOwner(creates []*endpoint.Endpoint) error {
-	_, ownership := splitOwnership(creates)
+// checkOwner refuses to act on an ownership record that shares its name with one
+// of another owner. ExternalDNS sees only one of them, so to each of the two
+// controllers the record may look like its own.
+func (i *index) checkOwner(changes *plan.Changes) error {
+	planned := map[string]map[string]bool{} // name of the ownership record -> owners
+	_, ownership := splitOwnership(allEndpoints(changes))
 	for _, ep := range ownership {
-		mine, plain := heritageOwner(ep.Targets[0])
-		for _, k := range i.byName[ep.DNSName] {
-			if k.recType != endpoint.RecordTypeTXT {
-				continue
+		if owner, plain := heritageOwner(ep.Targets[0]); plain {
+			if planned[ep.DNSName] == nil {
+				planned[ep.DNSName] = map[string]bool{}
 			}
-			if owner, ok := heritageOwner(k.target); plain && ok && owner != mine {
-				return validationErrorf("%s says that the name belongs to the owner %q", ep.DNSName, owner)
+			planned[ep.DNSName][owner] = true
+		}
+	}
+	for name, owners := range planned {
+		for _, k := range i.byName[name] {
+			if owner, plain := heritageOwner(k.target); plain && k.recType == endpoint.RecordTypeTXT && !owners[owner] {
+				return validationErrorf("%s also names %q as the owner; delete the ownership record that is wrong", name, owner)
 			}
 		}
 	}
 	return nil
 }
 
-// protects reports whether the record behind a leftover is there. When in doubt
-// it says yes, because removing the ownership record is what does the damage.
-func (i *index) protects(l leftover) bool {
-	if l.protected.name == "" || l.protected == (recordSet{l.ownership.DNSName, l.ownership.RecordType}) {
+// checkClaims refuses to change or delete a record whose ownership record is
+// gone. ApplyChanges needs it when it does not know what ExternalDNS has read.
+func (i *index) checkClaims(changes *plan.Changes) error {
+	for _, eps := range [][]*endpoint.Endpoint{changes.Delete, changes.UpdateOld} {
+		_, ownership := splitOwnership(eps)
+		for _, ep := range ownership {
+			if i.has(i.protectedSet(ep, eps)) && len(i.ownershipIDs(ep)) == 0 {
+				return fmt.Errorf("its ownership record %s is gone", ep.DNSName)
+			}
+		}
+	}
+	return nil
+}
+
+// claims lists the ownership records that a plan writes or removes, each with
+// the records it protects according to i.
+func (i *index) claims(changes *plan.Changes) []claim {
+	var claims []claim
+	for _, eps := range [][]*endpoint.Endpoint{changes.Create, changes.UpdateNew, changes.Delete} {
+		_, ownership := splitOwnership(eps)
+		for _, ep := range ownership {
+			c := claim{ownership: ep, protected: i.protectedSet(ep, eps), ours: map[string]recordKey{}}
+			for id, k := range i.byName[c.protected.name] {
+				if c.protected.contains(k) {
+					c.ours[id] = k
+				}
+			}
+			claims = append(claims, c)
+		}
+	}
+	return claims
+}
+
+// holds reports whether the zone has a record that a claim is there for: one of
+// those known before, by ID or by content, or the result of w. When in doubt it
+// says yes, because a record without its ownership record is lost to ExternalDNS.
+func (i *index) holds(c claim, w write) bool {
+	if c.protected == (recordSet{c.ownership.DNSName, c.ownership.RecordType}) {
 		// A TXT record that shares its name with its own ownership record cannot
 		// be told apart from it.
 		return true
 	}
-	return i.has(l.protected)
+	for set := range i.unreadable {
+		if c.protected.contains(recordKey{name: set.name, recType: set.recType}) {
+			return true
+		}
+	}
+	for id, k := range c.ours {
+		if current, ok := i.keyByID[id]; ok && c.protected.contains(current) || len(i.byKey[k]) > 0 {
+			return true
+		}
+	}
+	return c.protected.contains(w.key) && w.landed(i)
 }
 
-// has reports whether a record of the set exists, readable or not. An empty
-// type stands for any type.
+// contains reports whether a record belongs to the set. An empty type stands for
+// any type.
+func (s recordSet) contains(k recordKey) bool {
+	return s.name == k.name && (s.recType == "" || s.recType == k.recType)
+}
+
+// has reports whether a record of the set exists, readable or not.
 func (i *index) has(set recordSet) bool {
 	for s := range i.unreadable {
-		if s.name == set.name && (set.recType == "" || s.recType == set.recType) {
+		if set.contains(recordKey{name: s.name, recType: s.recType}) {
 			return true
 		}
 	}
 	for _, k := range i.byName[set.name] {
-		if set.recType == "" || k.recType == set.recType {
+		if set.contains(k) {
 			return true
 		}
 	}

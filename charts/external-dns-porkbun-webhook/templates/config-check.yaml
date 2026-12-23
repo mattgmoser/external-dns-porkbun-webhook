@@ -41,6 +41,12 @@ not recognise.
 {{- if not (kindIs "map" $extraArgs) -}}
 {{- fail "external-dns.extraArgs must be a map of flag names to values in this chart, for example {webhook-provider-url: \"http://127.0.0.1:8888\"}; the list form cannot be checked" -}}
 {{- end -}}
+{{- /* The checks below look flags up by name. "dry-run " or "dry-run=true" would get past them and still set the flag. */ -}}
+{{- range $flag, $_ := $extraArgs -}}
+  {{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" $flag) -}}
+    {{- fail (printf "external-dns.extraArgs has the key %q, which is not the plain name of a flag; write name: value, without leading dashes, spaces or =" $flag) -}}
+  {{- end -}}
+{{- end -}}
 {{- /* Kubernetes fills in $(VAR) and the dependency evaluates templates in extraArgs, both too late to be read here. */ -}}
 {{- $unreadable := "[$][(]|[{][{]" -}}
 
@@ -205,7 +211,8 @@ owner. A leading space does arrive, and the owner in existing records may have i
     {{- $values = list $values -}}
   {{- end -}}
   {{- range $value := $values -}}
-    {{- $argument := printf "--flag=%s" (toString $value) -}}
+    {{- /* ExternalDNS trims domain filters itself. */ -}}
+    {{- $argument := printf "--flag=%s" (eq $name "domainFilters" | ternary (toString $value | trim) (toString $value)) -}}
     {{- /* This is a map for "a: b", and the text of the error if YAML cannot read the value. */ -}}
     {{- $received := printf "- %s" $argument | fromYamlArray | first | toString -}}
     {{- if ne $received $argument -}}

@@ -128,8 +128,9 @@ kubectl -n external-dns rollout restart deployment/external-dns
 The webhook handles each DNS name by itself. It leaves a name exactly as it is, and still applies every other change, when:
 
 - an endpoint for it is invalid, for example a malformed hostname, a CNAME with two targets or a `set-identifier` annotation, or the cluster asks for nothing but a record type Porkbun does not have;
-- Porkbun refuses one of its records, for example a CNAME beside a TXT record;
+- Porkbun refuses one of its records, for example a CNAME beside a TXT record. In a zone that has reached Porkbun's limit of 2,500 records, that includes every new record, and a change of record type, which needs one more record for a moment;
 - its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state;
+- two ownership records name different owners for it;
 - Porkbun gave no clear answer to the last change, for example because of a timeout. The name waits for up to two minutes, until it is clear whether the change took effect;
 - its deletion would exceed `MAX_DELETES`.
 
@@ -248,7 +249,7 @@ Chart `0.9.0` keeps the bundled controller and the official chart dependency of 
 | `domainFilters` and `extraArgs.domain-filter` that share no name with `DOMAIN_FILTER` | Make them agree; nothing was being managed |
 | An `env` list without the credentials, `PORKBUN_DOMAIN` or `DOMAIN_FILTER` | Repeat every entry; Helm replaces lists |
 | `extraVolumes` or `extraVolumeMounts` without the Kubernetes API token | Keep the `kube-api-access-external-dns` entries beside your own |
-| `extraArgs` as a list | Write it as a map |
+| `extraArgs` as a list, or with a key that is not a plain flag name, such as `dry-run=true` | Write it as a map of flag names to values |
 | `txtOwnerId`, `txtPrefix`, `txtSuffix`, `annotationPrefix` or a `domainFilters` entry that YAML changes on the way to the controller, such as `team #1`, which arrives as `team` | Set the value that the message names; it is what the controller has been using |
 | `txtPrefix` or `txtSuffix` with whitespace around it | Remove it. ExternalDNS did not recognise its ownership records with a leading space, and picks them up again once it is gone |
 | `txtOwnerId` containing a comma, or a `txt-wildcard-replacement` that has uppercase letters or is not a string | ExternalDNS cannot read its own ownership records back with either. Inspect the existing `TXT` records before you change them |

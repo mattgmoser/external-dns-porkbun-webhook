@@ -56,6 +56,13 @@ func (f *fakePorkbun) removeByName(name string) {
 	}
 }
 
+// stopWaiting lets the time run out for every write without a clear answer.
+func (p *Provider) stopWaiting() {
+	for _, open := range p.unsettled {
+		open.until = time.Now().Add(-time.Second)
+	}
+}
+
 func assertContents(t *testing.T, fake *fakePorkbun, name string, want ...string) {
 	t.Helper()
 	if got := fake.contents(name); !reflect.DeepEqual(got, append([]string{}, want...)) {
@@ -73,6 +80,9 @@ func TestSpellingsOfOneNameStayTogether(t *testing.T) {
 		"www.example.com":             "ｗｗｗ.example.com",
 		"strasse.example.com":         "straße.example.com", // one name to ExternalDNS
 		"xn--strae-oqa.example.com":   "straße.example.com", // one name to everyone else
+		// The conversions report an error for these, but still give the name.
+		"ab--cd.xn--strae-oqa.example.com": "ab--cd.straße.example.com",
+		"app.xn--strae-oqa.example.com":    "app.straße.example.com。",
 	} {
 		t.Run(stored, func(t *testing.T) {
 			fake, prov, reg := isolated(t)
@@ -156,12 +166,23 @@ func TestUnsupportedTypeDoesNotReplaceARecord(t *testing.T) {
 	if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
 		t.Fatal(err)
 	}
-	assertHeld(t, reconcile(t, reg, endpoint.NewEndpoint(app, "DNAME", "host.example.net")), app)
+	dname := endpoint.NewEndpoint(app, "DNAME", "host.example.net")
+	assertHeld(t, reconcile(t, reg, dname), app)
+	// ExternalDNS does not manage TXT records unless told to, so this changes nothing.
+	assertHeld(t, reconcile(t, reg, dname, endpoint.NewEndpoint(app, "TXT", "text")), app)
 	assertContents(t, fake, app, "A 192.0.2.1")
 }
 
 // Between ExternalDNS's read and its write, someone else can step in.
 func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
+	orphan := []porkbun.Record{{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"}}
+	text := porkbun.Record{Name: appOwner, Type: "TXT", Content: "zz-verification=1", TTL: "600"}
+	replaceOwner := func(with ...porkbun.Record) func(*fakePorkbun) {
+		return func(f *fakePorkbun) {
+			f.removeByName(appOwner)
+			f.seed(with...)
+		}
+	}
 	for _, tt := range []struct {
 		title     string
 		before    []porkbun.Record
@@ -170,6 +191,21 @@ func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 		interfere func(*fakePorkbun)
 		want      []string
 	}{
+		{
+			title: "taken over by an owner whose name differs only in spaces", exists: true,
+			interfere: replaceOwner(porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner) + " ", TTL: "600"}),
+			want:      []string{"A 192.0.2.1"},
+		},
+		{
+			title: "the ownership record it counted on was taken over", before: orphan,
+			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1")},
+			interfere: replaceOwner(porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy("someone-else"), TTL: "600"}),
+		},
+		{
+			title: "the ownership record it counted on is gone, other text is not", before: append(orphan[:1:1], text),
+			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1")},
+			interfere: replaceOwner(text),
+		},
 		{
 			title: "handed to another controller", exists: true,
 			interfere: func(f *fakePorkbun) {
@@ -186,13 +222,10 @@ func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 			want: []string{"A 192.0.2.1"},
 		},
 		{
-			title:   "the ownership record it counted on is gone",
-			before:  []porkbun.Record{{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"}},
-			desired: []*endpoint.Endpoint{address(app, "192.0.2.1")},
-			interfere: func(f *fakePorkbun) {
-				f.removeByName(appOwner)
-			},
-			want: nil,
+			title:     "the ownership record it counted on is gone",
+			before:    orphan,
+			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1")},
+			interfere: replaceOwner(),
 		},
 	} {
 		t.Run(tt.title, func(t *testing.T) {
@@ -313,12 +346,7 @@ func TestUnclearWriteHoldsOnlyItsName(t *testing.T) {
 
 	other := address("other.example.com", "192.0.2.9")
 	changes := planCycle(t, reg, address(app, "192.0.2.1"), other)
-	// The waiting time runs out between the read and the write.
-	for _, work := range prov.leftovers {
-		for i := range work {
-			work[i].settled = time.Now().Add(-time.Second)
-		}
-	}
+	prov.stopWaiting() // between the read and the write
 	if err := prov.Ready(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +369,7 @@ func TestCleanupStopsAtTheFirstDeadRequest(t *testing.T) {
 		name := fmt.Sprintf("n%d.example.com", i)
 		ownership := endpoint.NewEndpoint("external-dns-a."+name, endpoint.RecordTypeTXT, ownedBy(isolationOwner))
 		fake.seed(porkbun.Record{Name: ownership.DNSName, Type: "TXT", Content: ownership.Targets[0], TTL: "600"})
-		prov.leftovers[name] = []leftover{{ownership: ownership, protected: recordSet{name, "A"}}}
+		prov.unsettled[name] = &unsettled{claims: []claim{{ownership: ownership, protected: recordSet{name, "A"}}}}
 	}
 	fake.failStatus.Store(http.StatusServiceUnavailable)
 	fake.failDeleteType.Store("TXT")
@@ -350,17 +378,129 @@ func TestCleanupStopsAtTheFirstDeadRequest(t *testing.T) {
 	if _, err := reg.Records(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 1 || len(prov.leftovers) != 3 {
-		t.Errorf("%d attempts and %d names left, want 1 and 3", attempts, len(prov.leftovers))
+	if attempts != 1 || len(prov.unsettled) != 3 {
+		t.Errorf("%d attempts and %d names left, want 1 and 3", attempts, len(prov.unsettled))
 	}
 	fake.failDeleteType.Store("")
 	if _, err := reg.Records(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 4 || len(prov.leftovers) != 0 {
-		t.Errorf("%d attempts and %d names left, want 4 and none", attempts, len(prov.leftovers))
+	if attempts != 4 || len(prov.unsettled) != 0 {
+		t.Errorf("%d attempts and %d names left, want 4 and none", attempts, len(prov.unsettled))
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{})
+}
+
+// A person can add a record just when Porkbun refuses ours. It must not be taken
+// for ours, or the next sync would delete it.
+func TestRecordAddedByHandIsNotMistakenForARefusedOne(t *testing.T) {
+	for _, target := range []string{"192.0.2.1", "192.0.2.99"} {
+		t.Run("refused create, "+target, func(t *testing.T) {
+			fake, _, reg := isolated(t)
+			fake.failCreateType.Store("A")
+			writes := 0
+			fake.interceptWrite = func() int {
+				if writes++; writes == 2 {
+					fake.seed(porkbun.Record{Name: app, Type: "A", Content: target, TTL: "600"})
+				}
+				return 0
+			}
+			assertHeld(t, reconcile(t, reg, address(app, "192.0.2.1")), app)
+			assertContents(t, fake, appOwner)
+			if err := reconcile(t, reg); err != nil {
+				t.Fatal(err)
+			}
+			assertContents(t, fake, app, "A "+target)
+		})
+	}
+	t.Run("ownership record that could not be deleted", func(t *testing.T) {
+		fake, _, reg := isolated(t)
+		if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
+			t.Fatal(err)
+		}
+		fake.failDeleteType.Store("TXT")
+		assertHeld(t, reconcile(t, reg), app)
+		fake.seed(porkbun.Record{Name: app, Type: "A", Content: "192.0.2.99", TTL: "600"})
+		assertHeld(t, reconcile(t, reg), app) // still refused, and ExternalDNS plans to delete the record
+		fake.failDeleteType.Store("")
+		if err := reconcile(t, reg); err != nil {
+			t.Fatal(err)
+		}
+		assertContents(t, fake, app, "A 192.0.2.99")
+		assertContents(t, fake, appOwner)
+	})
+}
+
+// The unclear request can be about one of several records. If the name is
+// removed before that record appears, it would come up without an owner.
+func TestUnclearSecondTargetHoldsItsName(t *testing.T) {
+	both := endpoint.NewEndpoint(app, endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2")
+	for title, before := range map[string][]*endpoint.Endpoint{"create": nil, "update": {address(app, "192.0.2.1")}} {
+		t.Run(title, func(t *testing.T) {
+			fake, prov, reg := isolated(t)
+			if err := reconcile(t, reg, before...); err != nil {
+				t.Fatal(err)
+			}
+			fake.failStatus.Store(http.StatusGatewayTimeout)
+			fake.failCreateContent.Store("192.0.2.2")
+			if err := reconcile(t, reg, both); err == nil {
+				t.Fatal("the unanswered create succeeded")
+			}
+			fake.failCreateContent.Store("")
+			assertHeld(t, reconcile(t, reg), app) // the source is gone
+			assertContents(t, fake, app, "A 192.0.2.1")
+
+			fake.seed(porkbun.Record{Name: app, Type: "A", Content: "192.0.2.2", TTL: "600"}) // it did take effect
+			if err := reconcile(t, reg); err != nil {
+				t.Fatal(err)
+			}
+			assertFakeRecordTypes(t, fake, map[string]int{})
+			if len(prov.unsettled) != 0 {
+				t.Errorf("still waiting for %v", prov.unsettled)
+			}
+		})
+	}
+}
+
+func TestUnclearDeleteHoldsItsName(t *testing.T) {
+	fake, _, reg := isolated(t)
+	if err := reconcile(t, reg, endpoint.NewEndpoint(app, endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2")); err != nil {
+		t.Fatal(err)
+	}
+	fake.failStatus.Store(http.StatusBadGateway)
+	fake.failDeleteContent.Store("192.0.2.2")
+	if err := reconcile(t, reg, address(app, "192.0.2.1")); err == nil {
+		t.Fatal("the unanswered delete succeeded")
+	}
+	fake.failDeleteContent.Store("")
+	assertHeld(t, reconcile(t, reg, address(app, "192.0.2.3")), app)
+	assertContents(t, fake, app, "A 192.0.2.1", "A 192.0.2.2")
+	fake.mu.Lock()
+	for id, r := range fake.records {
+		if r.Content == "192.0.2.2" {
+			delete(fake.records, id) // it did take effect
+		}
+	}
+	fake.mu.Unlock()
+	if err := reconcile(t, reg, address(app, "192.0.2.3")); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, fake, app, "A 192.0.2.3")
+}
+
+// If the webhook restarts between ExternalDNS's read and its write, it does not
+// know what the plan was based on.
+func TestPlanWithoutAReadIsCheckedAgainstTheOwnershipRecord(t *testing.T) {
+	fake, _, reg := isolated(t)
+	if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	changes := planCycle(t, reg)
+	fake.removeByName(appOwner)
+	fake.seed(porkbun.Record{Name: "theirs-a.app.example.com", Type: "TXT", Content: ownedBy("someone-else"), TTL: "600"})
+	restarted := newTXTRegistry(t, upstreamProviderAdapter{provider: newTestProvider(t, fake)})
+	assertHeld(t, restarted.ApplyChanges(context.Background(), changes), app)
+	assertContents(t, fake, app, "A 192.0.2.1")
 }
 
 // Porkbun may carry out a delete and never say so. The ownership record has to
@@ -423,18 +563,23 @@ func TestLoneOwnershipRecordIsMatchedToItsType(t *testing.T) {
 // refusal.
 func TestChangeToCNAMEKeepsAnAnswer(t *testing.T) {
 	cname := endpoint.NewEndpoint(app, endpoint.RecordTypeCNAME, "lb.example.net")
-	t.Run("a type this provider does not manage is in the way", func(t *testing.T) {
-		fake, _, reg := isolated(t)
-		if err := reconcile(t, reg, endpoint.NewEndpoint(app, endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2")); err != nil {
-			t.Fatal(err)
-		}
-		fake.seed(porkbun.Record{Name: app, Type: "OPENPGPKEY", Content: "a2V5", TTL: "600"})
-		writes := len(fake.writes)
-		assertHeld(t, reconcile(t, reg, cname), app)
-		if len(fake.writes) != writes {
-			t.Errorf("a change that cannot work was started: %v", fake.writes[writes:])
-		}
-	})
+	for title, record := range map[string]porkbun.Record{
+		"a type this provider does not manage":    {Name: app, Type: "OPENPGPKEY", Content: "a2V5", TTL: "600"},
+		"a record that this provider cannot read": {Name: app, Type: "MX", Content: "not a host name", Prio: "10", TTL: "600"},
+	} {
+		t.Run(title+" is in the way", func(t *testing.T) {
+			fake, _, reg := isolated(t)
+			if err := reconcile(t, reg, endpoint.NewEndpoint(app, endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2")); err != nil {
+				t.Fatal(err)
+			}
+			fake.seed(record)
+			writes := len(fake.writes)
+			assertHeld(t, reconcile(t, reg, cname), app)
+			if len(fake.writes) != writes {
+				t.Errorf("a change that cannot work was started: %v", fake.writes[writes:])
+			}
+		})
+	}
 	t.Run("refused with IPv4 and IPv6", func(t *testing.T) {
 		fake, _, reg := isolated(t)
 		if err := reconcile(t, reg, address(app, "2001:db8::1"), address(app, "192.0.2.1")); err != nil {
@@ -471,6 +616,14 @@ func TestOwnershipRecordOfAnotherOwnerIsRespected(t *testing.T) {
 	assertHeld(t, reconcile(t, reg, address("App.Example.com", "192.0.2.1")), app)
 	assertContents(t, fake, appOwner, "TXT "+ownedBy("someone-else"))
 	assertContents(t, fake, app)
+
+	// With both there already, ExternalDNS takes the record for its own.
+	fake.seed(
+		porkbun.Record{Name: app, Type: "A", Content: "192.0.2.1", TTL: "600"},
+		porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"})
+	assertHeld(t, reconcile(t, reg, address(app, "192.0.2.2")), app)
+	assertHeld(t, reconcile(t, reg), app)
+	assertContents(t, fake, app, "A 192.0.2.1")
 }
 
 // settle runs when a request has failed, and often that is because its context
@@ -490,8 +643,13 @@ func TestSettleOutlivesTheRequest(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
+			zone, err := prov.freshIndex(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch := &nameBatch{name: app, changes: plan.Changes{Create: []*endpoint.Endpoint{address(app, "192.0.2.1"), ownership}}}
 			cause := errors.New("the write failed")
-			err := prov.settle(ctx, app, cause, leftover{ownership: ownership, protected: recordSet{app, "A"}})
+			err = prov.settle(ctx, batch, &zone, cause)
 			if err != cause {
 				t.Errorf("error = %v, want only the cause", err)
 			}

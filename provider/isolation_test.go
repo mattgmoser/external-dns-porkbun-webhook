@@ -276,6 +276,8 @@ func TestBatchWideFailureStopsTheBatch(t *testing.T) {
 			prov := newTestProvider(t, fake)
 			fake.failStatus.Store(int32(status))
 			fake.failCreate.Store(true)
+			writes := 0
+			fake.interceptWrite = func() int { writes++; return 0 }
 			err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
 				{DNSName: "one.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 				{DNSName: "two.example.com", RecordType: "A", Targets: []string{"192.0.2.2"}},
@@ -289,8 +291,8 @@ func TestBatchWideFailureStopsTheBatch(t *testing.T) {
 			if errors.As(err, &held) {
 				t.Fatalf("a batch-wide failure was reported as held names: %v", err)
 			}
-			if calls := fake.calls.Load(); calls != 2 {
-				t.Fatalf("made %d API calls, want one retrieve and one failed create", calls)
+			if writes != 1 {
+				t.Fatalf("attempted %d writes, want only the first", writes)
 			}
 		})
 	}
@@ -428,11 +430,7 @@ func TestLateCreateKeepsItsOwner(t *testing.T) {
 		if got := fake.contents(ownerName); len(got) != 1 {
 			t.Fatalf("ownership = %v, want it kept until the create has had time to land", got)
 		}
-		for _, work := range prov.leftovers {
-			for i := range work {
-				work[i].settled = time.Now().Add(-time.Second)
-			}
-		}
+		prov.stopWaiting()
 		if err := reconcile(t, reg); err != nil {
 			t.Fatal(err)
 		}

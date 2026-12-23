@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -268,9 +269,9 @@ func (f *fakePorkbun) handleEdit(w http.ResponseWriter, r *http.Request, id stri
 	json.NewEncoder(w).Encode(map[string]string{"status": "SUCCESS"})
 }
 
-func idStr(n int64) string {
-	return "id-" + intToString(n)
-}
+// idStr returns the ID of a record as Porkbun lists it. A create answers with the
+// same number.
+func idStr(n int64) string { return strconv.FormatInt(n, 10) }
 
 func intToString(n int64) string {
 	const digits = "0123456789"
