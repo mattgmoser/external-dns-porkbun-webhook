@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -278,7 +279,7 @@ func TestBatchWideFailureStopsTheBatch(t *testing.T) {
 			fake.failCreate.Store(true)
 			writes := 0
 			fake.interceptWrite = func() int { writes++; return 0 }
-			err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+			err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{
 				{DNSName: "one.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 				{DNSName: "two.example.com", RecordType: "A", Targets: []string{"192.0.2.2"}},
 				{DNSName: "three.example.com", RecordType: "A", Targets: []string{"192.0.2.3"}},
@@ -692,6 +693,42 @@ func TestTypeChangeNeverLeavesNameWithoutRecord(t *testing.T) {
 	})
 }
 
+// ExternalDNS lists a name's record types in no particular order. Whatever it is,
+// clients that only have IPv4 must get an answer at every moment.
+func TestTypeChangeKeepsIPv4Answered(t *testing.T) {
+	const name = "moved.example.com"
+	v4 := endpoint.NewEndpoint(name, endpoint.RecordTypeA, "192.0.2.1")
+	v6 := endpoint.NewEndpoint(name, endpoint.RecordTypeAAAA, "2001:db8::1")
+	text := endpoint.NewEndpoint(name, endpoint.RecordTypeTXT, "text")
+	cname := endpoint.NewEndpoint(name, endpoint.RecordTypeCNAME, "lb.example.net")
+	for _, tt := range []struct{ from, to []*endpoint.Endpoint }{
+		{[]*endpoint.Endpoint{cname}, []*endpoint.Endpoint{v4, v6, text}},
+		{[]*endpoint.Endpoint{cname}, []*endpoint.Endpoint{text, v6, v4}},
+		{[]*endpoint.Endpoint{v4, v6, text}, []*endpoint.Endpoint{cname}},
+		{[]*endpoint.Endpoint{text, v6, v4}, []*endpoint.Endpoint{cname}},
+	} {
+		fake := newFakePorkbun()
+		prov := newTestProvider(t, fake)
+		if err := applyAfterRead(prov, &plan.Changes{Create: copyEndpoints(tt.from)}); err != nil {
+			t.Fatal(err)
+		}
+		fake.afterMutation = func(records map[string]porkbun.Record) {
+			for _, r := range records {
+				if r.Name == name && (r.Type == "A" || r.Type == "CNAME") {
+					return
+				}
+			}
+			t.Errorf("from %v to %v: IPv4 clients had no answer in the middle of the change", tt.from, tt.to)
+		}
+		if err := applyAfterRead(prov, &plan.Changes{Delete: copyEndpoints(tt.from), Create: copyEndpoints(tt.to)}); err != nil {
+			t.Fatal(err)
+		}
+		if got := fake.contents(name); len(got) != len(tt.to) {
+			t.Errorf("records = %v, want those of %v", got, tt.to)
+		}
+	}
+}
+
 // With policy=upsert-only, the chart's default, ExternalDNS asks for a CNAME but
 // never for the removal of the address record it replaces. That stays so on
 // every cycle, so it must not cost requests or churn ownership records.
@@ -716,7 +753,7 @@ func TestLastingCNAMEConflictCostsNoWrites(t *testing.T) {
 			prov := newTestProvider(t, fake)
 			ownership := endpoint.NewEndpoint("external-dns-x.app.example.com", endpoint.RecordTypeTXT, "heritage=external-dns,external-dns/owner=me")
 			ownership.Labels[endpoint.OwnedRecordLabelKey] = "app.example.com"
-			err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{tt.desired.DeepCopy(), ownership}})
+			err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{tt.desired.DeepCopy(), ownership}})
 			if !tt.held {
 				if err != nil {
 					t.Fatalf("allowed combination was refused: %v", err)
@@ -724,8 +761,8 @@ func TestLastingCNAMEConflictCostsNoWrites(t *testing.T) {
 				return
 			}
 			assertHeld(t, err, "app.example.com")
-			if calls := fake.calls.Load(); calls != 1 {
-				t.Errorf("made %d requests, want only the read", calls)
+			if len(fake.writes) != 0 {
+				t.Errorf("wrote %v, want nothing", fake.writes)
 			}
 		})
 	}
@@ -740,7 +777,7 @@ func TestReadyReportsBusyInsteadOfWaitingForAWrite(t *testing.T) {
 
 	var during error
 	fake.afterMutation = func(map[string]porkbun.Record) { during = prov.Ready(context.Background()) }
-	if err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+	if err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{
 		{DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 	}}); err != nil {
 		t.Fatal(err)
@@ -889,8 +926,12 @@ func TestStalePlanIsHeldAndPlannedAgain(t *testing.T) {
 				t.Errorf("ownership = %v, want %v", got, wantOwner)
 			}
 
-			// The next cycle plans from a fresh view and settles without a hold.
-			if err := reconcile(t, reg, desired...); err != nil {
+			// The next cycle plans from a fresh view and settles without a hold, unless
+			// the new record would belong to the other controller.
+			err = reconcile(t, reg, desired...)
+			if !tt.exists && slices.Contains(wantOwner, "TXT "+foreign) {
+				assertHeld(t, err, name)
+			} else if err != nil {
 				t.Errorf("next cycle: %v", err)
 			}
 		})
@@ -1021,7 +1062,7 @@ func TestUnreadableZoneFailsWithoutWrites(t *testing.T) {
 			if eps, err := prov.Records(context.Background()); err == nil {
 				t.Errorf("Records returned %d endpoints and no error", len(eps))
 			}
-			err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+			err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{
 				{DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 			}})
 			var held *HeldError
@@ -1051,7 +1092,7 @@ func TestFailedApplyDropsTheCachedView(t *testing.T) {
 	if err := prov.Ready(context.Background()); err != nil {
 		t.Fatalf("Ready did not use the cached view: %v", err)
 	}
-	_ = prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+	_ = applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{
 		{DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 	}})
 	if err := prov.Ready(context.Background()); err == nil {

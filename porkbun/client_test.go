@@ -144,11 +144,13 @@ func TestUncertainOutcomes(t *testing.T) {
 		{"no reply", []http.HandlerFunc{hang, hang}, true},
 		{"no reply, then still running", []http.HandlerFunc{hang, refuse(409, "IDEMPOTENCY_KEY_IN_USE")}, true},
 		{"no reply, then rate limited", []http.HandlerFunc{hang, refuse(429, "RATE_LIMIT_EXCEEDED")}, true},
-		{"no reply, then refused for good", []http.HandlerFunc{hang, refuse(400, "RECORD_CONFLICT")}, false},
+		{"no reply, then refused", []http.HandlerFunc{hang, refuse(400, "RECORD_CONFLICT")}, true},
+		{"server failure, then this address may not", []http.HandlerFunc{refuse(503, ""), refuse(403, "IP_NOT_ALLOWED")}, true},
 		{"empty object", []http.HandlerFunc{reply(`{}`), reply(`{}`)}, true},
 		{"null", []http.HandlerFunc{reply(`null`), reply(`null`)}, true},
 		{"unknown status", []http.HandlerFunc{reply(`{"status":"PENDING"}`), reply(`{"message":"waiting"}`)}, true},
-		{"no status, then refused for good", []http.HandlerFunc{reply(`{}`), reply(`{"status":"ERROR"}`)}, false},
+		{"no status, then refused", []http.HandlerFunc{reply(`{}`), reply(`{"status":"ERROR"}`)}, true},
+		{"success without the new record's ID", []http.HandlerFunc{reply(`{"status":"SUCCESS"}`)}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -618,10 +620,10 @@ func TestInterrupted2xxResponseDoesNotCommitAttemptState(t *testing.T) {
 	if err == nil || len(records) != 0 {
 		t.Fatalf("Retrieve() = %+v, %v; want an error for the missing list and no stale attempt state", records, err)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("transport received %d calls, want 2", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("transport received %d calls, want 3", calls.Load())
 	}
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
+	if len(keys) != 3 || keys[0] == "" || keys[0] != keys[1] || keys[0] != keys[2] {
 		t.Errorf("read retry did not reuse idempotency key: %v", keys)
 	}
 }

@@ -223,7 +223,7 @@ func (p *Provider) splitByName(changes *plan.Changes) ([]*nameBatch, error) {
 // them than allowed. Under policy=sync ExternalDNS deletes whatever its sources
 // no longer mention, so an ingress controller that restarts and briefly reports
 // no addresses, or a changed annotation prefix, can plan the removal of every
-// record at once. Names that only change are not counted.
+// record at once.
 func limitDeletes(batches []*nameBatch, limit int, idx *index) {
 	if limit <= 0 {
 		return
@@ -237,27 +237,34 @@ func limitDeletes(batches []*nameBatch, limit int, idx *index) {
 	}
 }
 
-// removesName reports whether a batch takes away a name's records and leaves it
-// without an address. A name that loses only its AAAA record is still there.
+// removesName reports whether a batch takes a name's last address away or, if it
+// has none, its last record. A name that loses only its AAAA record is still there.
 func (b *nameBatch) removesName(idx *index) bool {
-	if len(b.changes.Delete) == 0 || len(b.changes.Create) > 0 || len(b.changes.UpdateNew) > 0 {
+	deletes, _ := splitOwnership(b.changes.Delete)
+	if len(deletes) == 0 {
 		return false
 	}
 	going := map[recordKey]bool{}
-	for _, ep := range b.changes.Delete {
+	for _, ep := range deletes {
 		for _, target := range ep.Targets {
 			going[recordKey{ep.DNSName, ep.RecordType, target}] = true
 		}
 	}
-	for _, k := range idx.byName[b.changes.Delete[0].DNSName] {
-		switch k.recType {
-		case endpoint.RecordTypeA, endpoint.RecordTypeAAAA, endpoint.RecordTypeCNAME:
-			if !going[k] {
-				return false
-			}
-		}
+	hadAddress, hasAddress, hasRecord := false, false, false
+	for _, k := range idx.byName[deletes[0].DNSName] {
+		hadAddress = hadAddress || isAddress(k.recType)
+		hasAddress = hasAddress || isAddress(k.recType) && !going[k]
+		hasRecord = hasRecord || !going[k]
 	}
-	return true
+	creates, _ := splitOwnership(b.changes.Create)
+	for _, ep := range creates {
+		hasAddress = hasAddress || isAddress(ep.RecordType)
+		hasRecord = true
+	}
+	if hadAddress {
+		return !hasAddress
+	}
+	return !hasRecord
 }
 
 // takeTurns puts names in an order in which the Kubernetes objects behind them

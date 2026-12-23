@@ -145,9 +145,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     outputs:
-      image_ref: ${{ steps.verify_image.outputs.image_ref }}
       # Empty when a rerun found the immutable tag already published.
       built_digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
     concurrency:
       # Serialize immutable-tag reconciliation for tagged builds. Mutable
       # channels are promoted only after the chart and index are verified.
@@ -200,9 +200,11 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: latest=false
           tags: |
-            type=ref,event=branch
+            # A manual run can start from any branch or tag. Only main and v* tags
+            # may name an image, or one called 0.9.0 or latest would take that tag.
+            type=ref,event=branch,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=pr
-            type=semver,pattern={{version}}
+            type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             # A semver event rebuilds the same commit with a release VERSION.
             # Restrict sha-* to branch builds so that candidate tags never move.
             type=sha,prefix=sha-,format=short,enable=${{ github.ref_type == 'branch' }}
@@ -231,6 +233,8 @@ jobs:
             exit 1
           fi
 
+      # Keep this the last step. If the job fails after the push, a rerun finds the
+      # tag published, does not build again and has no digest left to attest.
       - name: Build and push
         id: build
         if: steps.exact.outputs.exists != 'true'
@@ -251,15 +255,45 @@ jobs:
           cache-from: ${{ github.ref_type == 'branch' && 'type=gha' || '' }}
           cache-to: ${{ github.ref_type == 'branch' && 'type=gha,mode=max' || '' }}
 
-      - name: Verify published release image
+  # Separate from the build, so that "Re-run failed jobs" repeats only this check
+  # and keeps the digest. Main-branch candidates are included: a change in what
+  # BuildKit publishes then shows up before it costs a version number.
+  inspect-image:
+    runs-on: ubuntu-latest
+    needs: build-image
+    outputs:
+      image_ref: ${{ steps.verify_image.outputs.image_ref }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify published image
         id: verify_image
-        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          BUILT_DIGEST: ${{ needs.build-image.outputs.built_digest }}
+          BUILT_VERSION: ${{ needs.build-image.outputs.version }}
         shell: bash
         run: |
           image="${REGISTRY}/${IMAGE_NAME}"
-          version=${GITHUB_REF_NAME#v}
           source="https://github.com/${GITHUB_REPOSITORY}"
-          digest="$(scripts/verify-image.sh "${image}:${version}" "$GITHUB_SHA" "$version" "$source")"
+          # A candidate is looked up by digest, because its tags can move.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version=${GITHUB_REF_NAME#v}
+            published="${image}:${version}"
+          else
+            version=$BUILT_VERSION
+            published="${image}@${BUILT_DIGEST}"
+          fi
+          digest="$(scripts/verify-image.sh "$published" "$GITHUB_SHA" "$version" "$source")"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "Published image returned an invalid digest: $digest" >&2
             exit 1
@@ -274,10 +308,9 @@ jobs:
   # release depends on it.
   attest-image:
     runs-on: ubuntu-latest
-    needs: build-image
-    # Also when build-image failed after its push: a rerun finds the immutable
-    # tag, does not build again and could never attest the image.
-    if: ${{ !cancelled() && (needs.build-image.result == 'success' || needs.build-image.outputs.built_digest != '') }}
+    needs: [build-image, inspect-image]
+    # Attest what was built even if its inspection failed.
+    if: ${{ !cancelled() && needs.build-image.result == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -304,7 +337,9 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE_REF: ${{ needs.build-image.outputs.image_ref || format('ghcr.io/{0}@{1}', github.repository, needs.build-image.outputs.built_digest) }}
+          # Without an inspected image there is no release, but the message below
+          # still has to say whether the build was attested.
+          IMAGE_REF: ${{ needs.inspect-image.outputs.image_ref || format('ghcr.io/{0}@{1}', github.repository, needs.build-image.outputs.built_digest) }}
           BUILT_DIGEST: ${{ needs.build-image.outputs.built_digest }}
         shell: bash
         run: |
@@ -323,7 +358,7 @@ jobs:
           if [[ -n "$BUILT_DIGEST" ]]; then
             recovery='Use "Re-run failed jobs", which attests it again. For a release, do not use "Re-run all jobs": it finds the image published and can no longer attest it.'
           else
-            recovery='This attempt did not build it and must not attest it. After an outage, use "Re-run failed jobs" here. If it was never attested, use "Re-run failed jobs" on the run that built it, which works unless all its jobs were rerun since. Otherwise release the next patch version.'
+            recovery='This attempt did not build it and must not attest it. After an outage, use "Re-run failed jobs" here. If it was never attested, use "Re-run failed jobs" on the run that built it, which works unless build-image has run there again. Otherwise release the next patch version.'
           fi
           echo "::error title=Image attestation::Could not verify an attestation of ${IMAGE_REF}, and no chart is released without one. ${recovery}"
           exit 1
@@ -332,12 +367,12 @@ jobs:
   # before a release tag uses up a version number that can never be reused.
   scan-image:
     runs-on: ubuntu-latest
-    needs: build-image
+    needs: inspect-image
     permissions:
       contents: read
       packages: read
     env:
-      IMAGE_REF: ${{ needs.build-image.outputs.image_ref || format('ghcr.io/{0}@{1}', github.repository, needs.build-image.outputs.built_digest) }}
+      IMAGE_REF: ${{ needs.inspect-image.outputs.image_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to GHCR for security scanning
@@ -371,7 +406,7 @@ jobs:
   release-chart:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [scan-image, attest-image]
+    needs: [inspect-image, scan-image, attest-image]
     outputs:
       package_digest: ${{ steps.verify_upload.outputs.package_digest }}
       package_url: ${{ steps.verify_upload.outputs.package_url }}
@@ -993,7 +1028,7 @@ jobs:
   promote-release:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-image, release-chart]
+    needs: [inspect-image, release-chart]
     concurrency:
       # Recompute precedence while holding the only mutable-channel lock. A
       # delayed older workflow must never move channels back after a newer tag.
@@ -1020,7 +1055,7 @@ jobs:
       - name: Promote fully verified highest stable release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SCANNED_IMAGE_REF: ${{ needs.build-image.outputs.image_ref }}
+          SCANNED_IMAGE_REF: ${{ needs.inspect-image.outputs.image_ref }}
           PACKAGE_DIGEST: ${{ needs.release-chart.outputs.package_digest }}
           PACKAGE_URL: ${{ needs.release-chart.outputs.package_url }}
           PROVENANCE_DIGEST: ${{ needs.release-chart.outputs.provenance_digest }}

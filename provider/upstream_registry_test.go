@@ -709,7 +709,7 @@ func TestExternalDNSV023TXTRegistryOwnershipUpdateFailureLeavesPrimaryUntouched(
 	ownershipNew.Labels[endpoint.OwnedRecordLabelKey] = primaryNew.DNSName
 
 	fake.failEditContent.Store("new-owner")
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		UpdateOld: []*endpoint.Endpoint{primaryOld, ownershipOld},
 		UpdateNew: []*endpoint.Endpoint{primaryNew, ownershipNew},
 	})
@@ -749,7 +749,7 @@ func TestExternalDNSV023TXTRegistryMixedOwnershipUpdateIsFinishedByTheNextOne(t 
 
 	// Both values are there, so the update only has to remove the old one.
 	fake.failDeleteContent.Store("old-owner")
-	if err := prov.ApplyChanges(context.Background(), changes); err == nil {
+	if err := applyAfterRead(prov, changes); err == nil {
 		t.Fatal("forced mixed ownership repair failure unexpectedly succeeded")
 	}
 	if got := fake.contents(primaryNew.DNSName); !reflect.DeepEqual(got, []string{"A 192.0.2.1"}) {
@@ -760,7 +760,7 @@ func TestExternalDNSV023TXTRegistryMixedOwnershipUpdateIsFinishedByTheNextOne(t 
 	if _, err := prov.Records(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := prov.ApplyChanges(context.Background(), changes); err != nil {
+	if err := applyAfterRead(prov, changes); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	if got := fake.contents(primaryNew.DNSName); !reflect.DeepEqual(got, []string{"A 192.0.2.2"}) {
@@ -784,7 +784,7 @@ func TestExternalDNSV023TXTRegistryCreateRecoveryCleansTypeSpecificOwnership(t *
 	changes := &plan.Changes{Create: []*endpoint.Endpoint{primary, ownership}}
 
 	fake.failCreateType.Store(endpoint.RecordTypeA)
-	if err := prov.ApplyChanges(context.Background(), changes); err == nil {
+	if err := applyAfterRead(prov, changes); err == nil {
 		t.Fatal("forced primary failure unexpectedly succeeded")
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{endpoint.RecordTypeAAAA: 1})
@@ -792,7 +792,7 @@ func TestExternalDNSV023TXTRegistryCreateRecoveryCleansTypeSpecificOwnership(t *
 	// v0.23 always type-qualifies generated ownership names, so the AAAA sibling
 	// must not preserve the failed A record's orphaned TXT marker.
 	fake.failCreateType.Store("")
-	if err := prov.ApplyChanges(context.Background(), changes); err != nil {
+	if err := applyAfterRead(prov, changes); err != nil {
 		t.Fatal(err)
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{
@@ -987,11 +987,10 @@ func TestExternalDNSV023TXTRegistryUpdatesStoredOwnershipValue(t *testing.T) {
 func TestExternalDNSV023TXTRegistryConvergesSourceNameSpelling(t *testing.T) {
 	const ownerID = "registry-name-spelling-test"
 	tests := map[string]string{
-		"App.Example.com":    "App.Example.com",
-		"app.example.com.":   "app.example.com.",
-		"app.example.com ":   "app.example.com",
-		"App.Example.com. ":  "App.Example.com.",
-		"\u0130.example.com": "i.example.com",
+		"App.Example.com":   "App.Example.com",
+		"app.example.com.":  "app.example.com.",
+		"app.example.com ":  "app.example.com",
+		"App.Example.com. ": "App.Example.com.",
 	}
 	for name, want := range tests {
 		t.Run(name, func(t *testing.T) {

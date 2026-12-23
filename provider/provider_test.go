@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -296,6 +298,28 @@ func intToString(n int64) string {
 
 // ----- tests -----
 
+// TestMain keeps every test on this machine. A provider that a test builds
+// without a fake behind it would otherwise talk to the real Porkbun.
+func TestMain(m *testing.M) {
+	dial := (&net.Dialer{}).DialContext
+	http.DefaultTransport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, _, _ := net.SplitHostPort(addr); !net.ParseIP(host).IsLoopback() {
+			return nil, fmt.Errorf("a test tried to reach %s", addr)
+		}
+		return dial(ctx, network, addr)
+	}
+	os.Exit(m.Run())
+}
+
+// applyAfterRead applies changes the way ExternalDNS does in every cycle, after
+// reading the zone.
+func applyAfterRead(prov *Provider, changes *plan.Changes) error {
+	if _, err := prov.Records(context.Background()); err != nil {
+		return err
+	}
+	return prov.ApplyChanges(context.Background(), changes)
+}
+
 func newTestProvider(t *testing.T, fake *fakePorkbun, options ...func(*Config)) *Provider {
 	t.Helper()
 	srv := httptest.NewServer(fake.handler())
@@ -361,7 +385,7 @@ func TestApplyChangesCreate(t *testing.T) {
 	fake := newFakePorkbun()
 	prov := newTestProvider(t, fake)
 
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		Create: []*endpoint.Endpoint{
 			{DNSName: "argocd.example.com", RecordType: "A", Targets: []string{"192.168.1.1"}, RecordTTL: 600},
 		},
@@ -382,7 +406,7 @@ func TestApplyCreateConvergesFreshDriftWithoutDuplicates(t *testing.T) {
 			porkbun.Record{ID: "stale-b", Name: "replay.example.com", Type: "A", Content: "192.0.2.10", TTL: "900"},
 		)
 		prov := newTestProvider(t, fake)
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{{
+		err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{{
 			DNSName: "replay.example.com", RecordType: "A", Targets: []string{"192.0.2.10"}, RecordTTL: 600,
 		}}})
 		if err != nil {
@@ -402,7 +426,7 @@ func TestApplyCreateConvergesFreshDriftWithoutDuplicates(t *testing.T) {
 		fake := newFakePorkbun()
 		fake.seed(porkbun.Record{ID: "alias", Name: "replay.example.com", Type: "ALIAS", Content: "target.example.net", TTL: "600"})
 		prov := newTestProvider(t, fake)
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{{
+		err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{{
 			DNSName: "replay.example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600,
 		}}})
 		if err != nil {
@@ -418,7 +442,7 @@ func TestApplyChangesDelete(t *testing.T) {
 	fake := newFakePorkbun()
 	fake.seed(porkbun.Record{Name: "foo.example.com", Type: "A", Content: "1.1.1.1", TTL: "600"})
 	prov := newTestProvider(t, fake)
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		Delete: []*endpoint.Endpoint{
 			{DNSName: "foo.example.com", RecordType: "A", Targets: []string{"1.1.1.1"}},
 		},
@@ -437,7 +461,7 @@ func TestApplyChangesUpdateTargets(t *testing.T) {
 	prov := newTestProvider(t, fake)
 	old := &endpoint.Endpoint{DNSName: "foo.example.com", RecordType: "A", Targets: []string{"1.1.1.1"}, RecordTTL: 600}
 	newEP := &endpoint.Endpoint{DNSName: "foo.example.com", RecordType: "A", Targets: []string{"2.2.2.2"}, RecordTTL: 600}
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		UpdateOld: []*endpoint.Endpoint{old},
 		UpdateNew: []*endpoint.Endpoint{newEP},
 	})
@@ -518,7 +542,7 @@ func TestDryRun(t *testing.T) {
 	prov := newTestProvider(t, fake)
 	prov.dryRun = true
 
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		Create: []*endpoint.Endpoint{
 			{DNSName: "x.example.com", RecordType: "A", Targets: []string{"1.1.1.1", "2.2.2.2"}, RecordTTL: 600},
 		},
@@ -929,7 +953,7 @@ func TestInvalidStructuredRecordIsHeldWithoutBlockingOthers(t *testing.T) {
 		t.Run(tt.recType, func(t *testing.T) {
 			fake := newFakePorkbun()
 			prov := newTestProvider(t, fake)
-			err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{
+			err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{
 				{DNSName: "valid.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}},
 				{DNSName: "invalid.example.com", RecordType: tt.recType, Targets: []string{tt.target}},
 			}})
@@ -1216,7 +1240,7 @@ func TestApplyChangesHoldsOnlyTheInvalidName(t *testing.T) {
 			tt.changes.Create = append(tt.changes.Create, &endpoint.Endpoint{
 				DNSName: bystander, RecordType: "A", Targets: []string{"192.0.2.9"},
 			})
-			err = newTestProvider(t, beside).ApplyChanges(context.Background(), tt.changes)
+			err = applyAfterRead(newTestProvider(t, beside), tt.changes)
 			assertHeld(t, err, tt.held...)
 			if want := []string{"create " + bystander + " A 192.0.2.9"}; !reflect.DeepEqual(beside.writes, want) {
 				t.Fatalf("writes = %v, want %v", beside.writes, want)
@@ -1296,7 +1320,7 @@ func TestTTLZeroUsesStableEffectiveDefault(t *testing.T) {
 	t.Run("create", func(t *testing.T) {
 		fake := newFakePorkbun()
 		prov := newTestProvider(t, fake)
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{{
+		err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{{
 			DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}, RecordTTL: 0,
 		}}})
 		if err != nil {
@@ -1313,15 +1337,15 @@ func TestTTLZeroUsesStableEffectiveDefault(t *testing.T) {
 		fake := newFakePorkbun()
 		fake.seed(porkbun.Record{ID: "existing", Name: "x.example.com", Type: "A", Content: "192.0.2.1", TTL: "600"})
 		prov := newTestProvider(t, fake)
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{
+		err := applyAfterRead(prov, &plan.Changes{
 			UpdateOld: []*endpoint.Endpoint{{DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}, RecordTTL: 600}},
 			UpdateNew: []*endpoint.Endpoint{{DNSName: "x.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}, RecordTTL: 0}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if calls := fake.calls.Load(); calls != 1 {
-			t.Fatalf("expected retrieve only, got %d API calls", calls)
+		if len(fake.writes) != 0 {
+			t.Fatalf("an update without a difference wrote %v", fake.writes)
 		}
 	})
 }
@@ -1425,7 +1449,7 @@ func TestMXPriorityParticipatesInRecordIdentity(t *testing.T) {
 		t.Fatalf("MX targets = %+v", eps)
 	}
 
-	err = prov.ApplyChanges(context.Background(), &plan.Changes{
+	err = applyAfterRead(prov, &plan.Changes{
 		UpdateOld: eps,
 		UpdateNew: []*endpoint.Endpoint{{
 			DNSName: "example.com", RecordType: "MX", Targets: []string{"20 mail.example.net"}, RecordTTL: 600,
@@ -1453,7 +1477,7 @@ func TestSRVPriorityParticipatesInRecordIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = prov.ApplyChanges(context.Background(), &plan.Changes{
+	err = applyAfterRead(prov, &plan.Changes{
 		UpdateOld: eps,
 		UpdateNew: []*endpoint.Endpoint{{
 			DNSName: "_sip._tcp.example.com", RecordType: "SRV", Targets: []string{"20 5 5060 sip.example.net."}, RecordTTL: 600,
@@ -1488,7 +1512,7 @@ func TestAliasMappingAndConvergence(t *testing.T) {
 	t.Run("apex CNAME creates stable ALIAS", func(t *testing.T) {
 		fake := newFakePorkbun()
 		prov := newTestProvider(t, fake)
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{{
+		err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{{
 			DNSName: "example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600,
 		}}})
 		if err != nil {
@@ -1507,15 +1531,15 @@ func TestAliasMappingAndConvergence(t *testing.T) {
 		if !ok || alias != "true" {
 			t.Fatalf("apex ALIAS metadata missing: %+v", eps[0])
 		}
-		fake.calls.Store(0)
+		writes := len(fake.writes)
 		desired := &endpoint.Endpoint{DNSName: "example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600}
-		if err := prov.ApplyChanges(context.Background(), &plan.Changes{
+		if err := applyAfterRead(prov, &plan.Changes{
 			UpdateOld: eps, UpdateNew: []*endpoint.Endpoint{desired},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if calls := fake.calls.Load(); calls != 1 {
-			t.Fatalf("stable apex ALIAS made %d calls; expected retrieve only", calls)
+		if len(fake.writes) != writes {
+			t.Fatalf("stable apex ALIAS was written again: %v", fake.writes[writes:])
 		}
 	})
 
@@ -1526,7 +1550,7 @@ func TestAliasMappingAndConvergence(t *testing.T) {
 		oldEP := &endpoint.Endpoint{DNSName: "www.example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600}
 		oldEP.SetProviderSpecificProperty("alias", "true")
 		newEP := &endpoint.Endpoint{DNSName: "www.example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600}
-		err := prov.ApplyChanges(context.Background(), &plan.Changes{
+		err := applyAfterRead(prov, &plan.Changes{
 			UpdateOld: []*endpoint.Endpoint{oldEP}, UpdateNew: []*endpoint.Endpoint{newEP},
 		})
 		if err != nil {
@@ -1558,7 +1582,7 @@ func TestAliasMappingAndConvergence(t *testing.T) {
 		prov := newTestProvider(t, fake)
 		ep := &endpoint.Endpoint{DNSName: "www.example.com", RecordType: "CNAME", Targets: []string{"target.example.net"}, RecordTTL: 600}
 		ep.SetProviderSpecificProperty("alias", "true")
-		if err := prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{ep}}); err != nil {
+		if err := applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{ep}}); err != nil {
 			t.Fatal(err)
 		}
 		for _, r := range fake.records {
@@ -1592,8 +1616,7 @@ func TestDuplicateRecordsRemainPlannerVisibleAndAreRepaired(t *testing.T) {
 		t.Fatalf("planner did not surface duplicate cleanup: %+v", planned)
 	}
 
-	fake.calls.Store(0)
-	if err := prov.ApplyChanges(context.Background(), planned); err != nil {
+	if err := applyAfterRead(prov, planned); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.records) != 1 {
@@ -1602,8 +1625,8 @@ func TestDuplicateRecordsRemainPlannerVisibleAndAreRepaired(t *testing.T) {
 	if _, ok := fake.records["keeper"]; !ok {
 		t.Fatalf("record with correct TTL was not retained: %+v", fake.records)
 	}
-	if calls := fake.calls.Load(); calls != 2 {
-		t.Fatalf("expected retrieve plus one duplicate delete, got %d calls", calls)
+	if len(fake.writes) != 1 {
+		t.Fatalf("writes = %v, want only the delete of the duplicate", fake.writes)
 	}
 }
 
@@ -1639,9 +1662,11 @@ func TestApplyChangesSerializesConcurrentCreateReplay(t *testing.T) {
 	}
 
 	makeChanges := func() *plan.Changes {
+		ownership := endpoint.NewEndpoint("external-dns-a.replay.example.com", endpoint.RecordTypeTXT, "heritage=external-dns,external-dns/owner=me")
+		ownership.Labels[endpoint.OwnedRecordLabelKey] = "replay.example.com"
 		return &plan.Changes{Create: []*endpoint.Endpoint{{
 			DNSName: "replay.example.com", RecordType: "A", Targets: []string{"192.0.2.10"}, RecordTTL: 600,
-		}}}
+		}, ownership}}
 	}
 	errs := make(chan error, 2)
 	go func() { errs <- prov.ApplyChanges(context.Background(), makeChanges()) }()
@@ -1661,11 +1686,8 @@ func TestApplyChangesSerializesConcurrentCreateReplay(t *testing.T) {
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.records) != 1 {
-		t.Fatalf("concurrent replay created %d records: %+v", len(fake.records), fake.records)
-	}
-	if calls := fake.calls.Load(); calls != 3 {
-		t.Fatalf("expected retrieve/create/retrieve, got %d API calls", calls)
+	if len(fake.writes) != 2 {
+		t.Fatalf("writes = %v, want one address and its ownership record", fake.writes)
 	}
 }
 
@@ -1695,7 +1717,7 @@ func TestRecordsWaitsForApplyAndCannotCacheIntermediateState(t *testing.T) {
 		case <-time.After(75 * time.Millisecond):
 		}
 	}
-	if err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	if err := applyAfterRead(prov, &plan.Changes{
 		UpdateOld: []*endpoint.Endpoint{{DNSName: "cache.example.com", RecordType: "A", Targets: []string{"192.0.2.1"}, RecordTTL: 600}},
 		UpdateNew: []*endpoint.Endpoint{{DNSName: "cache.example.com", RecordType: "A", Targets: []string{"192.0.2.2", "192.0.2.3"}, RecordTTL: 600}},
 	}); err != nil {
@@ -1731,7 +1753,7 @@ func TestOutOfScopeMalformedRecordsDoNotBlockRecordsOrApply(t *testing.T) {
 	if len(eps) != 1 || eps[0].DNSName != "one.managed.example.com" {
 		t.Fatalf("out-of-scope malformed record leaked or blocked Records: %+v", eps)
 	}
-	err = prov.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{{
+	err = applyAfterRead(prov, &plan.Changes{Create: []*endpoint.Endpoint{{
 		DNSName: "two.managed.example.com", RecordType: "A", Targets: []string{"192.0.2.2"}, RecordTTL: 600,
 	}}})
 	if err != nil {
@@ -1769,7 +1791,7 @@ func TestMixedTTLRRSetPlansAndConvergesAllTargets(t *testing.T) {
 	if len(firstPlan.UpdateOld) != 1 || len(firstPlan.UpdateNew) != 1 {
 		t.Fatalf("v0.23 planner did not surface mixed TTL drift: %+v", firstPlan)
 	}
-	if err := prov.ApplyChanges(context.Background(), firstPlan); err != nil {
+	if err := applyAfterRead(prov, firstPlan); err != nil {
 		t.Fatal(err)
 	}
 	for id, record := range fake.records {
@@ -1817,7 +1839,7 @@ func TestRawSubMinimumTTLPlansAndConverges(t *testing.T) {
 			if len(firstPlan.UpdateOld) != 1 || len(firstPlan.UpdateNew) != 1 {
 				t.Fatalf("v0.23 planner missed raw TTL %s: %+v", rawTTL, firstPlan)
 			}
-			if err := prov.ApplyChanges(context.Background(), firstPlan); err != nil {
+			if err := applyAfterRead(prov, firstPlan); err != nil {
 				t.Fatal(err)
 			}
 			if got := fake.records["legacy"].TTL; got != "600" {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -37,25 +38,35 @@ const (
 
 // write is one request that changes the zone.
 type write struct {
-	id  string    // the record it edits or deletes; empty for a create
-	key recordKey // the record it should lead to; empty for a delete
+	id    string              // the record it edits or deletes; empty for a create
+	key   recordKey           // the record it should lead to; empty for a delete
+	input porkbun.RecordInput // what that record should hold, in full
 }
 
-// landed reports whether the zone shows the result of the request.
+// landed reports whether the zone shows the result of the request. An edit may
+// change nothing but the TTL, and until it has taken effect it can still undo a
+// later change of the same record.
 func (w write) landed(zone *index) bool {
+	record, exists := zone.byID[w.id]
 	if w.key == (recordKey{}) {
-		_, exists := zone.keyByID[w.id]
 		return !exists
 	}
-	return len(zone.byKey[w.key]) > 0
+	if exists {
+		return zone.keyByID[w.id] == w.key && recordMatchesInput(record, w.input)
+	}
+	return slices.ContainsFunc(zone.byKey[w.key], func(id string) bool {
+		return recordMatchesInput(zone.byID[id], w.input)
+	})
 }
 
-// claim is an ownership record and what it is there for.
+// claim is an ownership record and what it is there for. Records are known by
+// their IDs: one that a person adds later is not ours, even with the same content.
 type claim struct {
-	ownership *endpoint.Endpoint   // with exactly one target
-	protected recordSet            // the type is empty if it is unclear which one is protected
-	ours      map[string]recordKey // the protected records that ExternalDNS made or took over, by ID
-	void      bool                 // none of ours is left, so the ownership record has to go
+	ownership *endpoint.Endpoint // with exactly one target
+	written   []string           // IDs of the ownership records it stands for
+	protected recordSet          // the type is empty if it is unclear which one is protected
+	ours      []string           // IDs of the protected records that ExternalDNS made or took over
+	void      bool               // none of ours is left, so the ownership record has to go
 }
 
 // unsettled is what a failed write leaves to be done for one name.
@@ -130,13 +141,10 @@ func (p *Provider) resolve(ctx context.Context, zone *index, names ...string) er
 		var left []claim
 		for pos, c := range open.claims {
 			c.void = c.void || !zone.holds(c, open.write)
-			if !c.void || len(zone.ownershipIDs(c.ownership)) == 0 {
+			if !c.void {
 				continue
 			}
-			err := p.deleteOwnership(ctx, c.ownership, zone)
-			if err == nil || unclear(err) {
-				p.cache.invalidate()
-			}
+			err := p.withdraw(ctx, c, open.write, zone)
 			if err == nil {
 				continue
 			}
@@ -155,6 +163,25 @@ func (p *Provider) resolve(ctx context.Context, zone *index, names ...string) er
 		open.claims, open.until = left, time.Time{}
 	}
 	return errors.Join(failed...)
+}
+
+// withdraw deletes the ownership records of a void claim, but not one that
+// someone has put in their place since.
+func (p *Provider) withdraw(ctx context.Context, c claim, w write, zone *index) error {
+	for _, id := range zone.ownershipIDs(c.ownership) {
+		created := w.id == "" && zone.keyByID[id] == w.key
+		if !created && !slices.Contains(c.written, id) {
+			continue
+		}
+		err := p.deleteIndexedRecord(ctx, zone, id, "delete-ownership")
+		if err == nil || unclear(err) {
+			p.cache.invalidate()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // freshIndex reads the zone past the cache.
@@ -269,6 +296,55 @@ func (i *index) checkOwner(changes *plan.Changes) error {
 	return nil
 }
 
+// checkMissingOwnership refuses a create that counts on another owner's ownership
+// record. ExternalDNS adds none to a create if there is one already, whoever wrote
+// it, for example a cluster that no longer exists. It would then take the record
+// for the other owner's and never change it again, and that one might delete it.
+//
+// The plan does not say which record that is, so this looks at all whose name
+// begins or ends with the first label of the created name. That of a wildcard
+// name is replaced. If enough of them can be ours, the create passes.
+func (i *index) checkMissingOwnership(changes *plan.Changes) error {
+	primaries, ownership := splitOwnership(changes.Create)
+	missing := len(primaries) - len(ownership)
+	if missing <= 0 || primaries[0].Labels[endpoint.OwnerLabelKey] == "" {
+		return nil
+	}
+	first, parent, _ := strings.Cut(primaries[0].DNSName, ".")
+	var foreign []string
+	for _, name := range sortedMapKeys(i.byName) {
+		head, sameParent := strings.CutSuffix(name, "."+parent)
+		if !sameParent || first != "*" && !strings.HasPrefix(head, first) && !strings.HasSuffix(head, first) {
+			continue
+		}
+		owners := map[string]bool{}
+		for _, k := range i.byName[name] {
+			if k.recType != endpoint.RecordTypeTXT {
+				continue
+			}
+			if owner, plain := heritageOwner(k.target); plain {
+				owners[owner] = true
+			} else if _, err := base64.StdEncoding.DecodeString(k.target); err == nil {
+				// It may be encrypted, and then it may be ours.
+				owners[primaries[0].Labels[endpoint.OwnerLabelKey]] = true
+			}
+		}
+		if owners[primaries[0].Labels[endpoint.OwnerLabelKey]] && len(owners) == 1 {
+			missing--
+		} else if len(owners) > 0 {
+			delete(owners, primaries[0].Labels[endpoint.OwnerLabelKey])
+			foreign = append(foreign, fmt.Sprintf("%s (owner %q)", name, sortedMapKeys(owners)[0]))
+		}
+	}
+	if missing <= 0 || len(foreign) == 0 {
+		return nil
+	}
+	if len(foreign) > 5 {
+		foreign = append(foreign[:5], "another one")
+	}
+	return validationErrorf("ExternalDNS would create it under the ownership record of another owner, and then never change it again: %s. Delete that TXT record if its owner no longer needs it", strings.Join(foreign, " or "))
+}
+
 // checkClaims refuses to change or delete a record whose ownership record is
 // gone. ApplyChanges needs it when it does not know what ExternalDNS has read.
 func (i *index) checkClaims(changes *plan.Changes) error {
@@ -290,10 +366,10 @@ func (i *index) claims(changes *plan.Changes) []claim {
 	for _, eps := range [][]*endpoint.Endpoint{changes.Create, changes.UpdateNew, changes.Delete} {
 		_, ownership := splitOwnership(eps)
 		for _, ep := range ownership {
-			c := claim{ownership: ep, protected: i.protectedSet(ep, eps), ours: map[string]recordKey{}}
+			c := claim{ownership: ep, written: i.ownershipIDs(ep), protected: i.protectedSet(ep, eps)}
 			for id, k := range i.byName[c.protected.name] {
 				if c.protected.contains(k) {
-					c.ours[id] = k
+					c.ours = append(c.ours, id)
 				}
 			}
 			claims = append(claims, c)
@@ -303,8 +379,8 @@ func (i *index) claims(changes *plan.Changes) []claim {
 }
 
 // holds reports whether the zone has a record that a claim is there for: one of
-// those known before, by ID or by content, or the result of w. When in doubt it
-// says yes, because a record without its ownership record is lost to ExternalDNS.
+// those known before, or the result of w. When in doubt it says yes, because a
+// record without its ownership record is lost to ExternalDNS.
 func (i *index) holds(c claim, w write) bool {
 	if c.protected == (recordSet{c.ownership.DNSName, c.ownership.RecordType}) {
 		// A TXT record that shares its name with its own ownership record cannot
@@ -316,12 +392,12 @@ func (i *index) holds(c claim, w write) bool {
 			return true
 		}
 	}
-	for id, k := range c.ours {
-		if current, ok := i.keyByID[id]; ok && c.protected.contains(current) || len(i.byKey[k]) > 0 {
+	for _, id := range c.ours {
+		if k, ok := i.keyByID[id]; ok && c.protected.contains(k) {
 			return true
 		}
 	}
-	return c.protected.contains(w.key) && w.landed(i)
+	return c.protected.contains(w.key) && len(i.byKey[w.key]) > 0
 }
 
 // contains reports whether a record belongs to the set. An empty type stands for
@@ -369,9 +445,14 @@ func (i *index) protectedSet(ownership *endpoint.Endpoint, eps []*endpoint.Endpo
 	for _, ep := range primaries {
 		types[ep.RecordType] = struct{}{}
 	}
+	_, plain := heritageOwner(ownership.Targets[0])
 	known := func(name string) bool {
-		return i.has(recordSet{name, endpoint.RecordTypeTXT}) ||
-			slices.ContainsFunc(all, func(ep *endpoint.Endpoint) bool { return ep.DNSName == name })
+		for _, k := range i.byName[name] {
+			if _, owner := heritageOwner(k.target); k.recType == endpoint.RecordTypeTXT && (owner || !plain) {
+				return true
+			}
+		}
+		return slices.ContainsFunc(all, func(ep *endpoint.Endpoint) bool { return ep.DNSName == name })
 	}
 	name := ownership.DNSName
 	for _, places := range [][][2]int{typeBesideLabel(name, set.name, types), typeInAffix(name, set.name, types)} {

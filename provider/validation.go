@@ -44,14 +44,15 @@ func plannerKey(name string) string { return convertName(plannerIDNA, name) }
 // ExternalDNS does. It serves to recognize a name, never to write one.
 func convertName(profile *idna.Profile, name string) string {
 	ascii, _ := profile.ToASCII(strings.TrimSpace(name))
-	return strings.TrimSuffix(ascii, ".")
+	return strings.TrimRight(ascii, ".")
 }
 
 // spellings returns every name in the zone that a source may mean by raw: the
 // name as written, as ExternalDNS compares it, and as today's punycode, which
 // differs from that for a few letters such as the German sharp s.
 func spellings(raw string) []string {
-	names := []string{canonicalDNSName(raw), plannerKey(raw), convertName(punycode, raw)}
+	written := strings.TrimRight(canonicalDNSName(raw), ".")
+	names := []string{written, plannerKey(raw), convertName(punycode, raw)}
 	slices.Sort(names)
 	return slices.Compact(names)
 }
@@ -227,21 +228,32 @@ func effectiveTTL(ttl endpoint.TTL) int64 {
 // ExternalDNS webhook client re-attaches source objects by Endpoint.Key(), so a
 // rewritten name would drop that object's events and status. The planner and
 // domain filters already ignore ASCII case and a final dot, and ApplyChanges
-// canonicalizes names in validateEndpoint. Anything else is still rewritten:
+// canonicalizes names in validateEndpoint. Two things are still rewritten:
 //   - surrounding whitespace, which the domain filter does not ignore, so the
 //     planner would drop the endpoint and could delete its current record;
-//   - a non-ASCII name, because strings.ToLower maps some letters, such as
-//     U+0130, to ASCII. ExternalDNS's IDNA mapping does not, so the original
-//     spelling would no longer match the stored record.
+//   - a non-ASCII name, which is never published but has to be recognized.
 func plannerName(raw string) string {
 	if name := strings.TrimSpace(raw); isASCII(name) {
 		return name
 	}
-	return canonicalDNSName(raw)
+	return plannerKey(raw)
+}
+
+// checkSpelling refuses names in Unicode. Lowercasing alone would turn some of
+// them into another name, and ExternalDNS and today's browsers do not agree on
+// what others mean.
+func checkSpelling(name string) error {
+	if !isASCII(name) {
+		return fmt.Errorf("DNS name %q has to be written in punycode", name)
+	}
+	return nil
 }
 
 // adjustEndpoint validates and normalizes a desired endpoint.
 func (p *Provider) adjustEndpoint(ep *endpoint.Endpoint, canonicalName string) error {
+	if err := checkSpelling(ep.DNSName); err != nil {
+		return err
+	}
 	if err := validateDNSName(canonicalName, true); err != nil {
 		return fmt.Errorf("invalid DNS name %q: %w", ep.DNSName, err)
 	}
@@ -384,6 +396,9 @@ func isRegistryOwnershipTXT(ep *endpoint.Endpoint) bool {
 func (p *Provider) validateEndpoint(ep *endpoint.Endpoint, desired bool) error {
 	if ep == nil {
 		return fmt.Errorf("endpoint must not be nil")
+	}
+	if err := checkSpelling(ep.DNSName); err != nil {
+		return err
 	}
 	ep.DNSName = canonicalDNSName(ep.DNSName)
 	if err := validateDNSName(ep.DNSName, true); err != nil {

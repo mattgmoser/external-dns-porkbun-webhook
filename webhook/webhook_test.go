@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,8 @@ type fakeProvider struct {
 	applyErr   error
 	adjusted   []*endpoint.Endpoint // if set, the answer of AdjustEndpoints
 	adjustErr  error
+	onHold     int
+	ctxErr     error // of the latest ApplyChanges when it began
 	filter     *endpoint.DomainFilter
 }
 
@@ -53,6 +56,7 @@ func (p *fakeProvider) Ready(context.Context) error {
 }
 
 func (p *fakeProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
+	p.ctxErr = ctx.Err()
 	if p.applying != nil {
 		p.applying <- struct{}{}
 		<-ctx.Done()
@@ -66,6 +70,8 @@ func (p *fakeProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) 
 	p.changes = changes
 	return p.applyErr
 }
+
+func (p *fakeProvider) OnHold(others ...providerimpl.HeldName) int { return p.onHold + len(others) }
 
 func (p *fakeProvider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
 	if p.adjustErr != nil {
@@ -719,4 +725,31 @@ func waitForHTTP(t *testing.T, url string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("server did not become ready at %s", url)
+}
+
+// ExternalDNS's deadline starts with the request, not when it has been read.
+func TestApplyTimeoutIncludesReadingTheRequest(t *testing.T) {
+	p := &fakeProvider{}
+	s := New(Config{Provider: p, ApplyTimeout: 20 * time.Millisecond})
+	body, slow := io.Pipe()
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		_, _ = io.WriteString(slow, `{"create":[]}`)
+		_ = slow.Close()
+	}()
+	req := httptest.NewRequest(http.MethodPost, "/records", body)
+	req.Header.Set("Content-Type", MediaType)
+	s.apiServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	if p.ctxErr == nil {
+		t.Error("the batch started with its full time, although reading the request had used it up")
+	}
+}
+
+func TestHeldNamesMetricIncludesNamesWithoutAChange(t *testing.T) {
+	p := &fakeProvider{onHold: 3}
+	s := newHandlerServer(p)
+	serveAPI(s, http.MethodPost, "/adjustendpoints", MediaType, []byte(`[]`))
+	if got := s.metrics.heldNames.Load(); got != 3 {
+		t.Errorf("held names = %d after a cycle without changes, want 3", got)
+	}
 }

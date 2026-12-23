@@ -1,6 +1,10 @@
 package main
 
 import (
+	"math"
+	"os"
+	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -113,5 +117,34 @@ func TestLoadConfigRequiresCredentialsAndDomain(t *testing.T) {
 
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("loadConfig() succeeded without required configuration")
+	}
+}
+
+func TestLimitMemory(t *testing.T) {
+	before := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(before) })
+	for _, tt := range []struct {
+		title, content, env string
+		want                int64
+	}{
+		{title: "the chart's limit", content: "100663296\n", want: 80 << 20},
+		{title: "no limit", content: "max\n", want: math.MaxInt64},
+		{title: "set by the user", content: "100663296\n", env: "50MiB", want: math.MaxInt64},
+		{title: "not in a container", want: math.MaxInt64},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			t.Setenv("GOMEMLIMIT", tt.env)
+			debug.SetMemoryLimit(math.MaxInt64)
+			file := filepath.Join(t.TempDir(), "memory.max")
+			if tt.content != "" {
+				if err := os.WriteFile(file, []byte(tt.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			limitMemory(file)
+			if got := debug.SetMemoryLimit(-1); got != tt.want {
+				t.Errorf("limit = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }

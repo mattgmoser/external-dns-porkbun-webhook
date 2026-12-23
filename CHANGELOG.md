@@ -10,12 +10,12 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - Annotations meant for another provider (`webhook-*`, `record-type`, and `alias` on an address record) are now ignored with a warning. They say nothing about a Porkbun record.
 - A record that Porkbun refused stopped the batch, so names after it waited for a lucky ordering, and a refused update kept every new name from being created. The webhook now goes on with the next name. Throttling, outages, timeouts and refused credentials still stop the batch.
 - A record in the zone that the provider could not parse, for example one added by hand, stopped all reading and writing. It is now left out with a warning, and only its own name and type are off limits.
-- A cluster with more than about 32,000 endpoints, or a single Ingress with a hostname annotation of about 250 KB, exceeded the webhook's 4 MiB request limit, and ExternalDNS exited on the resulting 413. The limit is now 32 MiB for the list of all endpoints, as in ExternalDNS, and 8 MiB for the changes to this zone, about 22,000 new hostnames. Endpoints outside the zone no longer use memory. A request above a limit gets a status that ExternalDNS retries. When a batch does not fit into one cycle, Kubernetes objects take turns.
+- A cluster with more than about 32,000 endpoints, or a single Ingress with a hostname annotation of about 250 KB, exceeded the webhook's 4 MiB request limit, and ExternalDNS exited on the resulting 413. The limit is now 32 MiB for the list of all endpoints, as in ExternalDNS, 4 MiB for the names in this zone, and 8 MiB for the changes to it, about 22,000 new short hostnames. Endpoints outside the zone no longer use memory. A request above a limit gets a status that ExternalDNS retries. When a batch does not fit into one cycle, Kubernetes objects take turns.
 - An ownership record that Porkbun refused to delete or to update made every later read fail, and with it every update in the zone, until the Pod was restarted. It now costs only its own name.
 
 ### Fixed: a change could take a name offline
 
-- A changed target was deleted before its replacement was created, at least 1.1 seconds later. Resolvers that asked in between could cache the missing name for up to 30 minutes, and if Porkbun refused the new target, the record **and its ownership record** were gone. Records are now rewritten in place. A refused change leaves the old answer standing.
+- A changed target was deleted before its replacement was created, at least 1.1 seconds later. Resolvers that asked in between could cache the missing name for up to 30 minutes, and if Porkbun refused the new target, the record **and its ownership record** were gone. Records are now rewritten in place, one at a time. A record whose change is refused keeps its old value.
 - A change of record type, such as from an IP address to a load balancer hostname, deleted the old record at the start of the batch and created the new one at its end. It is now rewritten in place too.
 
 ### Fixed: records without an owner, and owners without a record
@@ -23,8 +23,9 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - When Porkbun was slow to finish a create, the webhook gave up, removed the ownership record, and the record then appeared without an owner. ExternalDNS never updated or deleted it. The ownership record is now kept, and the name left alone, until the outcome is clear.
 - A Pod that stopped in the middle of a deletion could leave an ownership record behind. If someone later created that name by hand, ExternalDNS took it for its own and `policy: sync` deleted it. The webhook now finishes the name it is working on before it exits.
 - Before writing, the webhook now compares the zone with what it last told ExternalDNS. If another controller has claimed a name since, or if someone has added or changed a record there, the name is left for the next cycle instead of being deleted or adopted.
+- If another cluster had left an ownership record behind, ExternalDNS created its own record at that name without one, and never updated or deleted it. The name is now held, and the log names the `TXT` record to delete.
 - A name with two ownership values of the same owner lost only one of them when it was deleted. The other claimed whatever was added there later.
-- An ordinary TXT value that shared a name with an ownership record and sorted before it hid the owner from ExternalDNS.
+- An ordinary TXT value that shared a name with an ownership record and sorted before it hid the owner from ExternalDNS. That still happens with encrypted ownership records, which look like any other text.
 - A first sync that did not fit into ExternalDNS's deadline, from about 270 hostnames with this chart, never published any: all ownership records were written first, removed in the next cycle, and written again. Each name is now finished before the next one starts.
 
 ### Fixed: other
@@ -34,13 +35,14 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - A write batch of 10 seconds or more made the webhook report itself as not ready.
 - `DOMAIN_FILTER` without a usable name, such as `,` or `.`, widened the scope to the whole zone. The webhook now refuses to start, also if only one of several entries names nothing.
 - A zone with an internationalized name could not be used with an explicit `DOMAIN_FILTER`.
+- The webhook tells Go about the container's memory limit, so that it collects garbage before the kernel ends the process.
 - Whitespace around the API keys, such as the newline that `kubectl create secret --from-file` keeps, is removed.
 - After a 429 the client waits for the time Porkbun asks for, at most five minutes, before any further request, not only before the retry of the same one.
 - A reply from Porkbun without a recognizable status was taken for a refusal. It now counts as no answer. A zone listing without a list of records was taken for an empty zone.
 
 ### Added
 
-- `MAX_DELETES` limits how many names one reconciliation may leave without an address. It is off by default.
+- `MAX_DELETES` limits how many names one reconciliation may remove, or leave without an address. It is off by default.
 - Metrics `edns_porkbun_held_names` and `edns_porkbun_api_requests_total`, and latency buckets up to 300 seconds.
 - Porkbun's warnings are logged. The most useful one says that the zone is delegated to other nameservers, so that stored records do not resolve.
 
@@ -49,6 +51,7 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - Refuse ExternalDNS's `--dry-run` unless the webhook's `DRY_RUN` is on. ExternalDNS ignores the flag for webhook providers: it logs that nothing will be changed and then sends every change, deletes included.
 - Refuse the TXT registry's cache (`--txt-cache-interval`), with which ExternalDNS can recreate a record without its ownership record.
 - Refuse `registry: noop` with `policy: sync`, filters that name another zone or do not overlap, an `env`, `extraVolumes` or `extraVolumeMounts` override that drops a required entry, a `txtOwnerId` with a comma, and a `txt-wildcard-replacement` that has uppercase letters or is not a string.
+- Refuse `extraArgs` with which ExternalDNS does not start: a flag that the official chart already renders, a quoted or listed `dry-run`, and `enable-legacy-annotation-prefix` with the old prefix.
 - Refuse an owner, prefix or filter that would reach the controller as another value. The official chart renders them without quotes, so `team #1` and `team #2` both arrived as the owner `team`.
 - Accept a mirror as the controller's image repository, `valueFrom` for the zone and its filter, and an `env` list without the listener entries.
 - Add a values schema that refuses settings placed beside `external-dns`, where they were ignored.
@@ -68,7 +71,7 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - Start the binary and the container image in CI, and scan main-branch candidates. Until now a broken image or a finding in the base image only showed up after a version number was used up.
 - CI takes its Go release from the Dockerfile. Dependabot's Go updates changed only that file and therefore always failed CI, which kept a fixable finding in the published image for 30 days.
 - Run Trivy `v0.77.0`, Helm `v3.22.2`, golangci-lint `v2.16.0` and chart-releaser `1.10.1` in CI, release and the daily security scan. On the same inputs and vulnerability database, Trivy `v0.77.0` reports exactly what `v0.72.0` did.
-- chart-releaser `1.9.0` and later create a GitHub release as a draft, upload its assets and only then publish it. An interrupted upload now leaves a draft with no tag instead of a published release with missing assets. The release workflow's reconcile step finds this release's drafts and, once every other check has passed, deletes them before a rerun. It deletes a draft only if chart-releaser left it for this attempt; any other draft for the tag stops the step without changes. A partial published release is now deleted by its validated ID rather than by tag name.
+- chart-releaser `1.9.0` and later create a GitHub release as a draft, upload its assets and only then publish it. An interrupted upload now leaves a draft with no tag instead of a published release with missing assets. The release workflow's reconcile step finds this release's drafts and, once every other check has passed, deletes them before a rerun. It deletes a draft only if it looks exactly like one that chart-releaser left for this release; any other draft for the tag stops the step without changes. A partial published release is now deleted by its validated ID rather than by tag name.
 - Pin chart-releaser's archive SHA-256 in the release workflow instead of trusting `checksums.txt` from the same release, and escape the version in the release workflow's changelog check, which treated `.` as any character.
 
 ## 0.8.0

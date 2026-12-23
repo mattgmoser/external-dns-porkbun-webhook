@@ -200,7 +200,8 @@ environment at process start.
 
 An endpoint that is invalid, or a record Porkbun refuses, only holds back its own
 name. The webhook container's log gives the reason and the
-`edns_porkbun_held_names` metric counts such names; alert on it being above zero.
+`edns_porkbun_held_names` metric counts such names; alert on it being above zero,
+and on ExternalDNS's own `external_dns_controller_consecutive_soft_errors`.
 
 ## Uninstall
 

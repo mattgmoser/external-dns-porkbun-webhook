@@ -83,13 +83,18 @@ func TestSpellingsOfOneNameStayTogether(t *testing.T) {
 		// The conversions report an error for these, but still give the name.
 		"ab--cd.xn--strae-oqa.example.com": "ab--cd.straße.example.com",
 		"app.xn--strae-oqa.example.com":    "app.straße.example.com。",
+		"dots.example.com":                 "dots.example.com..",
+		"dots.xn--bcher-kva.example.com":   "dots.bücher.example.com..",
+		"xn--i-9bb.example.com":            "İ.example.com",
 	} {
 		t.Run(stored, func(t *testing.T) {
 			fake, prov, reg := isolated(t)
 			if err := reconcile(t, reg, address(stored, "192.0.2.1")); err != nil {
 				t.Fatal(err)
 			}
-			err := reconcile(t, reg, endpoint.NewEndpoint(wanted, endpoint.RecordTypeCNAME, "lb.example.net"))
+			cname := endpoint.NewEndpoint(wanted, endpoint.RecordTypeCNAME, "lb.example.net")
+			cname.DNSName = wanted // the constructor removes a final dot
+			err := reconcile(t, reg, cname)
 			var held *HeldError
 			if !errors.As(err, &held) {
 				t.Errorf("error = %v, want the name to be held", err)
@@ -102,7 +107,7 @@ func TestSpellingsOfOneNameStayTogether(t *testing.T) {
 			}
 			batches, err := prov.splitByName(&plan.Changes{
 				Delete: []*endpoint.Endpoint{address(stored, "192.0.2.1")},
-				Create: []*endpoint.Endpoint{endpoint.NewEndpoint(wanted, endpoint.RecordTypeCNAME, "lb.example.net")},
+				Create: []*endpoint.Endpoint{cname},
 			})
 			if err != nil || len(batches) != 1 || batches[0].err == nil {
 				t.Errorf("batches = %+v, error %v; want one that is held", batches, err)
@@ -151,7 +156,7 @@ func TestDeleteAndCreateOfOneRecordIsRefused(t *testing.T) {
 	if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
 		t.Fatal(err)
 	}
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		Delete: []*endpoint.Endpoint{address(app, "192.0.2.1")},
 		Create: []*endpoint.Endpoint{address(app, "192.0.2.1")},
 	})
@@ -177,6 +182,7 @@ func TestUnsupportedTypeDoesNotReplaceARecord(t *testing.T) {
 func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 	orphan := []porkbun.Record{{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"}}
 	text := porkbun.Record{Name: appOwner, Type: "TXT", Content: "zz-verification=1", TTL: "600"}
+	competing := porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy("z-someone-else"), TTL: "600"}
 	replaceOwner := func(with ...porkbun.Record) func(*fakePorkbun) {
 		return func(f *fakePorkbun) {
 			f.removeByName(appOwner)
@@ -190,7 +196,32 @@ func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 		desired   []*endpoint.Endpoint
 		interfere func(*fakePorkbun)
 		want      []string
+		// The next cycle cannot tell a record put back by hand from its own, because
+		// the ownership record is still there. It only must not act on the old plan.
+		keepsOwner bool
+		staysHeld  bool // until a person has decided whose name it is
 	}{
+		{
+			title: "its other record type was handed over", exists: true,
+			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1"), address(app, "2001:db8::1")},
+			interfere: replaceOwner(competing),
+			want:      []string{"A 192.0.2.1"},
+		},
+		{
+			title: "a second owner claims the ownership record it counted on", before: orphan,
+			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1")},
+			interfere: func(f *fakePorkbun) { f.seed(competing) },
+			staysHeld: true,
+		},
+		{
+			title: "replaced by hand with the same address", exists: true,
+			interfere: func(f *fakePorkbun) {
+				f.removeByName(app)
+				f.seed(porkbun.Record{Name: app, Type: "A", Content: "192.0.2.1", TTL: "600"})
+			},
+			want:       []string{"A 192.0.2.1"},
+			keepsOwner: true,
+		},
 		{
 			title: "taken over by an owner whose name differs only in spaces", exists: true,
 			interfere: replaceOwner(porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy(isolationOwner) + " ", TTL: "600"}),
@@ -200,6 +231,7 @@ func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 			title: "the ownership record it counted on was taken over", before: orphan,
 			desired:   []*endpoint.Endpoint{address(app, "192.0.2.1")},
 			interfere: replaceOwner(porkbun.Record{Name: appOwner, Type: "TXT", Content: ownedBy("someone-else"), TTL: "600"}),
+			staysHeld: true,
 		},
 		{
 			title: "the ownership record it counted on is gone, other text is not", before: append(orphan[:1:1], text),
@@ -244,7 +276,11 @@ func TestPlanIsHeldIfItsNameChanged(t *testing.T) {
 				t.Errorf("a held name was written to: %v", fake.writes[writes:])
 			}
 			assertContents(t, fake, app, tt.want...)
-			if err := reconcile(t, reg, tt.desired...); err != nil {
+			switch err := reconcile(t, reg, tt.desired...); {
+			case tt.staysHeld:
+				assertHeld(t, err, app)
+				assertContents(t, fake, app, tt.want...)
+			case err != nil && !tt.keepsOwner:
 				t.Errorf("next cycle: %v", err)
 			}
 		})
@@ -368,8 +404,8 @@ func TestCleanupStopsAtTheFirstDeadRequest(t *testing.T) {
 	for i := range 3 {
 		name := fmt.Sprintf("n%d.example.com", i)
 		ownership := endpoint.NewEndpoint("external-dns-a."+name, endpoint.RecordTypeTXT, ownedBy(isolationOwner))
-		fake.seed(porkbun.Record{Name: ownership.DNSName, Type: "TXT", Content: ownership.Targets[0], TTL: "600"})
-		prov.unsettled[name] = &unsettled{claims: []claim{{ownership: ownership, protected: recordSet{name, "A"}}}}
+		fake.seed(porkbun.Record{ID: name, Name: ownership.DNSName, Type: "TXT", Content: ownership.Targets[0], TTL: "600"})
+		prov.unsettled[name] = &unsettled{claims: []claim{{ownership: ownership, written: []string{name}, protected: recordSet{name, "A"}}}}
 	}
 	fake.failStatus.Store(http.StatusServiceUnavailable)
 	fake.failDeleteType.Store("TXT")
@@ -429,6 +465,87 @@ func TestRecordAddedByHandIsNotMistakenForARefusedOne(t *testing.T) {
 		assertContents(t, fake, app, "A 192.0.2.99")
 		assertContents(t, fake, appOwner)
 	})
+}
+
+// An edit that changes only the TTL shows no new address. It can still arrive
+// after the next change, and would undo it, because that change edits the same
+// record.
+func TestLateEditCannotUndoTheNextChange(t *testing.T) {
+	fake, _, reg := isolated(t)
+	with := func(ttl endpoint.TTL) *endpoint.Endpoint {
+		ep := address(app, "192.0.2.1")
+		ep.RecordTTL = ttl
+		return ep
+	}
+	if err := reconcile(t, reg, with(600)); err != nil {
+		t.Fatal(err)
+	}
+	fake.failStatus.Store(http.StatusServiceUnavailable)
+	fake.failEditType.Store("A")
+	if err := reconcile(t, reg, with(900)); err == nil {
+		t.Fatal("the unanswered edit succeeded")
+	}
+	fake.failEditType.Store("")
+	cname := endpoint.NewEndpoint(app, endpoint.RecordTypeCNAME, "lb.example.net")
+	assertHeld(t, reconcile(t, reg, cname), app)
+
+	fake.mu.Lock()
+	for id, r := range fake.records {
+		if r.Type == "A" {
+			r.TTL = "900" // it does take effect
+			fake.records[id] = r
+		}
+	}
+	fake.mu.Unlock()
+	if err := reconcile(t, reg, cname); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, fake, app, "CNAME lb.example.net")
+}
+
+// Porkbun deleted the record without saying so, and someone has put the same
+// address back since. That one is theirs.
+func TestRecordPutBackByHandSurvivesALateDelete(t *testing.T) {
+	fake, _, reg := isolated(t)
+	if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	fake.failStatus.Store(http.StatusServiceUnavailable)
+	fake.failDeleteType.Store("A")
+	if err := reconcile(t, reg); err == nil {
+		t.Fatal("the unanswered delete succeeded")
+	}
+	fake.failDeleteType.Store("")
+	fake.removeByName(app)
+	fake.seed(porkbun.Record{Name: app, Type: "A", Content: "192.0.2.1", TTL: "600"})
+	if err := reconcile(t, reg); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, fake, app, "A 192.0.2.1")
+	assertContents(t, fake, appOwner)
+}
+
+// While an ownership record waits to be removed, someone can repair the name by
+// putting back both records. The cleanup must only remove what it was about.
+func TestCleanupSparesANewOwnershipRecord(t *testing.T) {
+	fake, _, reg := isolated(t)
+	fake.failCreateType.Store("A")
+	fake.failDeleteType.Store("TXT")
+	assertHeld(t, reconcile(t, reg, address(app, "192.0.2.1")), app)
+	fake.failCreateType.Store("")
+	fake.failDeleteType.Store("")
+	fake.removeByName(appOwner)
+	restored := ownedBy(isolationOwner) + ",external-dns/resource=ingress/default/restored"
+	fake.seed(
+		porkbun.Record{Name: app, Type: "A", Content: "192.0.2.2", TTL: "600"},
+		porkbun.Record{Name: appOwner, Type: "TXT", Content: restored, TTL: "600"})
+	if err := reconcile(t, reg, address(app, "192.0.2.2")); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, fake, app, "A 192.0.2.2")
+	if got := fake.contents(appOwner); len(got) != 1 {
+		t.Errorf("ownership = %v, want the restored record", got)
+	}
 }
 
 // The unclear request can be about one of several records. If the name is
@@ -501,6 +618,10 @@ func TestPlanWithoutAReadIsCheckedAgainstTheOwnershipRecord(t *testing.T) {
 	restarted := newTXTRegistry(t, upstreamProviderAdapter{provider: newTestProvider(t, fake)})
 	assertHeld(t, restarted.ApplyChanges(context.Background(), changes), app)
 	assertContents(t, fake, app, "A 192.0.2.1")
+
+	// A create without its ownership record counts on one that may be gone.
+	err := newTestProvider(t, fake).ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{address("new.example.com", "192.0.2.1")}})
+	assertHeld(t, err, "new.example.com")
 }
 
 // An outage can begin right after a refusal, while its ownership record is being
@@ -584,6 +705,9 @@ func TestLoneOwnershipRecordIsMatchedToItsType(t *testing.T) {
 						}
 					}
 				}
+				// Other text at names that would fit must not count.
+				decoy := strings.Replace(names.ToTXTName(host, lone), "a", "aaaa", 1)
+				zone = append(zone, porkbun.Record{ID: "decoy", Name: decoy, Type: "TXT", Content: "zz-verification=1"})
 				ownership := endpoint.NewEndpoint(names.ToTXTName(host, lone), endpoint.RecordTypeTXT, ownedBy(isolationOwner))
 				ownership.Labels[endpoint.OwnedRecordLabelKey] = host
 				idx := indexRecords(zone)
@@ -779,6 +903,155 @@ func TestMaxDeletesCountsNamesThatDisappear(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{"A": 1, "TXT": 1})
+}
+
+// ExternalDNS adds no ownership record to a create if there is one at that name,
+// whoever wrote it. The new record would then belong to that owner.
+func TestCreateDoesNotCountOnAnotherOwner(t *testing.T) {
+	const similar = "external-dns-a.my" + app
+	heritage := func(name, owner string) porkbun.Record {
+		return porkbun.Record{Name: name, Type: "TXT", Content: ownedBy(owner), TTL: "600"}
+	}
+	encrypted := func(name string) porkbun.Record {
+		value := endpoint.Labels{endpoint.OwnerLabelKey: isolationOwner}.Serialize(false, true, []byte(strings.Repeat("k", 32)))
+		return porkbun.Record{Name: name, Type: "TXT", Content: value, TTL: "600"}
+	}
+	wildcard := address("*.example.com", "192.0.2.1")
+	for _, tt := range []struct {
+		title   string
+		zone    []porkbun.Record
+		desired *endpoint.Endpoint
+		held    string // part of the reason, empty if the create goes ahead
+	}{
+		{"left by another owner", []porkbun.Record{heritage(appOwner, "old-cluster")}, nil, appOwner + ` (owner "old-cluster")`},
+		{"left by another owner, beside other text", []porkbun.Record{heritage(appOwner, "old-cluster"), {Name: "_dmarc." + app, Type: "TXT", Content: "v=DMARC1; p=none", TTL: "600"}}, nil, appOwner},
+		{"left by two owners", []porkbun.Record{heritage(appOwner, "old-cluster"), heritage(appOwner, isolationOwner)}, nil, appOwner},
+		{"left by this owner", []porkbun.Record{heritage(appOwner, isolationOwner)}, nil, ""},
+		{"left by this owner, beside a similar name of another", []porkbun.Record{heritage(appOwner, isolationOwner), heritage(similar, "old-cluster")}, nil, ""},
+		{"left by this owner, encrypted", []porkbun.Record{encrypted(appOwner), heritage(similar, "old-cluster")}, nil, ""},
+		{"for another type", []porkbun.Record{heritage("external-dns-cname."+app, "old-cluster")}, nil, ""},
+		{"wildcard, left by another owner", []porkbun.Record{heritage("external-dns-a._wildcard.example.com", "old-cluster")}, wildcard, "external-dns-a._wildcard.example.com"},
+		{"wildcard, left by this owner", []porkbun.Record{heritage("external-dns-a._wildcard.example.com", isolationOwner), heritage(appOwner, "old-cluster")}, wildcard, ""},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			fake := newFakePorkbun()
+			fake.seed(tt.zone...)
+			reg := newTXTRegistry(t, upstreamProviderAdapter{provider: newTestProvider(t, fake)}, func(cfg *externaldns.Config) {
+				cfg.TXTEncryptEnabled = strings.Contains(tt.title, "encrypted")
+				cfg.TXTEncryptAESKey = strings.Repeat("k", 32)
+			})
+			desired := tt.desired
+			if desired == nil {
+				desired = address(app, "192.0.2.1")
+			}
+			err := reconcile(t, reg, desired)
+			if tt.held == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertContents(t, fake, desired.DNSName, "A 192.0.2.1")
+				return
+			}
+			assertHeld(t, err, desired.DNSName)
+			if !strings.Contains(err.Error(), tt.held) || !strings.Contains(err.Error(), "old-cluster") {
+				t.Errorf("reason = %v, want it to name %s", err, tt.held)
+			}
+			if len(fake.writes) != 0 {
+				t.Errorf("writes = %v, want none", fake.writes)
+			}
+			// The person deletes what the message names.
+			for _, r := range tt.zone {
+				if strings.Contains(r.Content, "old-cluster") {
+					fake.removeByName(r.Name)
+				}
+			}
+			if err := reconcile(t, reg, desired); err != nil {
+				t.Fatal(err)
+			}
+			assertContents(t, fake, desired.DNSName, "A 192.0.2.1")
+		})
+	}
+}
+
+// What counts is whether a name still has an address, or still exists at all.
+func TestMaxDeletesLooksAtWhatIsLeft(t *testing.T) {
+	text := func(name, value string) *endpoint.Endpoint {
+		return endpoint.NewEndpoint(name, endpoint.RecordTypeTXT, value)
+	}
+	each := func(eps ...func(string) *endpoint.Endpoint) (all []*endpoint.Endpoint) {
+		for _, name := range []string{"a.example.com", "b.example.com"} {
+			for _, ep := range eps {
+				all = append(all, ep(name))
+			}
+		}
+		return all
+	}
+	ipv4 := func(name string) *endpoint.Endpoint { return address(name, "192.0.2.1") }
+	old := func(name string) *endpoint.Endpoint { return text(name, "old") }
+	changed := func(name string) *endpoint.Endpoint { return text(name, "new") }
+	for _, tt := range []struct {
+		title         string
+		before, after []*endpoint.Endpoint
+		held          bool
+	}{
+		{"address goes, text changes", each(ipv4, old), each(changed), true},
+		{"address is replaced by text", each(ipv4), each(old), true},
+		{"text goes, address stays", each(ipv4, old), each(ipv4), false},
+		{"text was all there was", each(old), nil, true},
+		{"text is replaced by an address", each(old), each(ipv4), false},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			_, prov, _ := isolated(t, func(cfg *Config) { cfg.MaxDeletes = 1 })
+			types := []string{"A", "AAAA", "CNAME", "TXT"}
+			reg := newTXTRegistry(t, upstreamProviderAdapter{provider: prov}, func(cfg *externaldns.Config) { cfg.ManagedDNSRecordTypes = types })
+			cycle := func(desired []*endpoint.Endpoint) error {
+				current, err := reg.Records(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				adjusted, err := reg.AdjustEndpoints(copyEndpoints(desired))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return reg.ApplyChanges(context.Background(), (&plan.Plan{
+					Current: current, Desired: adjusted, Policies: []plan.Policy{&plan.SyncPolicy{}}, ManagedRecords: types, OwnerID: isolationOwner,
+				}).Calculate().Changes)
+			}
+			if err := cycle(tt.before); err != nil {
+				t.Fatal(err)
+			}
+			if err := cycle(tt.after); (err != nil) != tt.held {
+				t.Errorf("error = %v, want held = %t", err, tt.held)
+			}
+		})
+	}
+}
+
+// ExternalDNS drops an endpoint of a type that it does not manage and then has
+// nothing to change. The name still cannot be published, and someone should know.
+func TestOnHoldCountsNamesWithoutAChange(t *testing.T) {
+	fake, prov, reg := isolated(t)
+	bad := endpoint.NewEndpoint(app, "DNAME", "host.example.net")
+	if err := reconcile(t, reg, bad, address("fine.example.com", "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	if got := prov.OnHold(); got != 1 {
+		t.Errorf("%d names on hold, want 1", got)
+	}
+	if got := prov.OnHold(HeldName{Name: app}, HeldName{Name: "other.example.com"}); got != 2 {
+		t.Errorf("%d names on hold with those of a batch, want 2", got)
+	}
+	if err := reconcile(t, reg, address("fine.example.com", "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	if got := prov.OnHold(); got != 0 {
+		t.Errorf("%d names on hold after the source was fixed, want none", got)
+	}
+	fake.failDeleteType.Store("TXT")
+	assertHeld(t, reconcile(t, reg), "fine.example.com")
+	if got := prov.OnHold(); got != 1 {
+		t.Errorf("%d names on hold while one ownership record cannot be removed, want 1", got)
+	}
 }
 
 // One Ingress can list thousands of names, more than fit into one cycle.

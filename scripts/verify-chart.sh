@@ -255,6 +255,15 @@ for value in '"other.test"' '["other.test"]' '[]'; do
     --set-json "external-dns.extraArgs.domain-filter=$value" < "$none"
 done
 rejects 'is outside PORKBUN_DOMAIN' --set-string "$scope=other.test" --set-json "external-dns.extraArgs.domain-filter=\"\$(ZONE)\"" < "$none"
+# With a regex of either kind ExternalDNS ignores the literal filters.
+for flag in regex-domain-filter regex-domain-exclusion; do
+  variable="EXTERNAL_DNS_$(tr a-z- A-Z_ <<< "$flag")"
+  accepts --set-string 'external-dns.domainFilters[0]=other.test' --set-string "external-dns.extraArgs.$flag=ci" < "$none"
+  accepts --set-string 'external-dns.domainFilters[0]=other.test' --set-json "external-dns.env=[{\"name\":\"$variable\",\"value\":\"ci\"}]" < "$none"
+  rejects 'have no name in common' --set-string 'external-dns.domainFilters[0]=other.test' --set-string "external-dns.extraArgs.$flag=" \
+    --set-json "external-dns.env=[{\"name\":\"$variable\",\"value\":\"ci\"}]" < "$none"
+  rejects 'is outside PORKBUN_DOMAIN' --set-string "$scope=other.test" --set-string "external-dns.extraArgs.$flag=ci" < "$none"
+done
 
 # The sidecar and its loopback listener are the security boundary.
 for value in aws ' webhook '; do
@@ -281,6 +290,26 @@ for key in 'dry-run ' 'dry-run=true' 'dry-run # off' '--dry-run' 'txt-cache-inte
   rejects 'is not the plain name of a flag' --set-json "external-dns.extraArgs={\"webhook-provider-url\":\"http://127.0.0.1:8888\",\"$key\":null}" < "$none"
 done
 
+# ExternalDNS does not start when one of these flags is given twice.
+for flag in annotation-prefix interval log-format log-level policy provider registry txt-owner-id txt-prefix txt-suffix; do
+  rejects "extraArgs.$flag conflicts with a flag" --set-string "external-dns.extraArgs.$flag=x" < "$none"
+done
+rejects 'Set external-dns.txtOwnerId instead' --set-string 'external-dns.extraArgs.txt-owner-id=x' < "$none"
+# The dependency renders these only when its own value is set.
+for pair in annotation-filter=annotationFilter events=triggerLoopOnEvent gateway-listener-sets=enableGatewayListenerSets \
+  gateway-namespace=gatewayNamespace label-filter=labelFilter; do
+  accepts --set "external-dns.extraArgs.${pair%=*}=true" < "$none"
+  own=true
+  case $pair in *Filter | *Namespace) own='"a"' ;; esac
+  rejects "Set external-dns.${pair#*=} instead" --set "external-dns.extraArgs.${pair%=*}=true" --set-json "external-dns.${pair#*=}=$own" < "$none"
+done
+accepts --set-string 'external-dns.txtPrefix=' --set-string 'external-dns.extraArgs.txt-suffix=-edns' < "$none"
+accepts --set-json 'external-dns.extraArgs.interval=[]' < "$none"
+# The others may repeat.
+for flag in domain-filter events-emit exclude-domains fqdn-template managed-record-types namespace source; do
+  accepts --set-string "external-dns.extraArgs.$flag=x" < "$none"
+done
+
 # ExternalDNS ignores its own dry-run flag for webhook providers. A value that
 # cannot be read here may turn it on.
 for value in true null '"true"' '"1"' '["true"]' '["false", "true"]' "\"\$(DRY)\"" '"{{ true }}"' '["{{ true }}"]'; do
@@ -295,12 +324,21 @@ done
 for value in '"value":"false"' '"value":""'; do
   accepts --set-json "external-dns.env=[{\"name\":\"EXTERNAL_DNS_DRY_RUN\",$value}]" < "$none"
 done
-for value in false '["false"]'; do
-  accepts --set-json "external-dns.extraArgs.dry-run=$value" < "$none"
-done
+accepts --set-json 'external-dns.extraArgs.dry-run=false' < "$none"
 # An empty list is off, because it renders no flag at all.
 accepts --set-json 'external-dns.extraArgs.dry-run=[]' < "$none"
 forbid_literal '--dry-run'
+# Any other value renders as --dry-run=<value>, which ExternalDNS does not parse.
+for value in '["false"]' '["true"]' '"false"' '"true"'; do
+  rejects 'dry-run must be true or false without quotes' --set-json "external-dns.extraArgs.dry-run=$value" --set-string "$dry_run=true" < "$none"
+done
+# A flag wins over the variable of the same name.
+variable='external-dns.env=[{"name":"EXTERNAL_DNS_DRY_RUN","value":"true"}]'
+accepts --set-json "$variable" --set-json 'external-dns.extraArgs.dry-run=false' < "$none"
+rejects 'does not stop a webhook provider' --set-json "$variable" --set-json 'external-dns.extraArgs.dry-run=[]' < "$none"
+rejects 'does not stop a webhook provider' --set-json 'external-dns.env=[{"name":"EXTERNAL_DNS_DRY_RUN","value":"false"}]' \
+  --set-json 'external-dns.extraArgs.dry-run=null' < "$none"
+accepts --set-json 'external-dns.env=[{"name":"DRY_RUN","value":"true"}]' < "$none"
 # The webhook must understand its own setting. It does not start with t or y.
 for value in 1 true YES on; do
   accepts --set-json 'external-dns.extraArgs.dry-run=true' --set-string "$dry_run=$value" < "$none"
@@ -355,6 +393,26 @@ external-dns:
   extraVolumes: []
   extraVolumeMounts: []
 YAML
+# The chart's serviceAccount setting only applies to an account that it creates.
+accepts << 'YAML'
+external-dns:
+  automountServiceAccountToken: null
+  serviceAccount: { create: false, name: existing }
+  extraVolumes: []
+  extraVolumeMounts: []
+YAML
+rejects 'would have no Kubernetes API token' << 'YAML'
+external-dns:
+  automountServiceAccountToken: null
+  extraVolumes: []
+  extraVolumeMounts: []
+YAML
+rejects 'would have no Kubernetes API token' << 'YAML'
+external-dns:
+  serviceAccount: { create: false, name: existing }
+  extraVolumes: []
+  extraVolumeMounts: []
+YAML
 # A complete short list works. The listeners default to the same addresses.
 accepts << 'YAML'
 external-dns:
@@ -396,6 +454,14 @@ done
 for value in '"value":"0s"' '"value":""'; do
   accepts --set-json "external-dns.env=[{\"name\":\"EXTERNAL_DNS_TXT_CACHE_INTERVAL\",$value}]" < "$none"
 done
+variable='external-dns.env=[{"name":"EXTERNAL_DNS_TXT_CACHE_INTERVAL","value":"20m"}]'
+accepts --set-json "$variable" --set-json 'external-dns.extraArgs.txt-cache-interval="0s"' < "$none"
+rejects 'remove external-dns.extraArgs.txt-cache-interval' --set-json "$variable" --set-json 'external-dns.extraArgs.txt-cache-interval=[]' < "$none"
+for value in true false null; do
+  rejects 'txt-cache-interval needs a duration' --set-json "external-dns.extraArgs.txt-cache-interval=$value" --set external-dns.registry=noop < "$none"
+done
+# Without a registry nobody reads the owner back.
+accepts --set-string 'external-dns.txtOwnerId=api\,us' --set external-dns.registry=noop < "$none"
 rejects 'deletes every record in scope' --set external-dns.registry=noop --set external-dns.policy=sync < "$none"
 accepts --set external-dns.registry=noop --set external-dns.policy=upsert-only < "$none"
 accepts --set external-dns.policy=sync < "$none"
@@ -444,6 +510,13 @@ accepts --set-string 'external-dns.annotationPrefix=internal.example.com/' < "$n
 accepts --set-string 'external-dns.annotationPrefix=external-dns.kubernetes.io/' \
   --set 'external-dns.extraArgs.enable-legacy-annotation-prefix=true' < "$none"
 require_literal '            - --enable-legacy-annotation-prefix'
+# With the old prefix still set, ExternalDNS refuses to start.
+for value in true null; do
+  rejects 'does not start with enable-legacy-annotation-prefix' --set-json "external-dns.extraArgs.enable-legacy-annotation-prefix=$value" < "$none"
+done
+rejects 'does not start with enable-legacy-annotation-prefix' \
+  --set-json 'external-dns.env=[{"name":"EXTERNAL_DNS_ENABLE_LEGACY_ANNOTATION_PREFIX","value":"true"}]' < "$none"
+accepts --set-json 'external-dns.extraArgs.enable-legacy-annotation-prefix=false' < "$none"
 
 # Older controller tags carry fixable findings, and the dependency chart falls
 # back to its floating appVersion tag when this one is empty, so any override
@@ -474,6 +547,21 @@ forbid_literal 'WARNING:'
 notes --set-string "external-dns.provider.webhook.image.tag=$chart_version@$other_digest" < "$none"
 forbid_literal 'WARNING:'
 
+# The first label of an ownership record has 63 characters for the host name, the
+# record type and the parts of the prefix and suffix next to it.
+bare='NOTE: with this txtPrefix or txtSuffix, the ownership record of a bare domain'
+notes --set-string 'external-dns.txtPrefix=test-%{RECORD_TYPE}.' < "$none"
+forbid_literal 'NOTE:'
+for pair in external-dns-=44 edns.=57 =57 'edns-%{record_type}-=52' '%{RECORD_TYPE}.edns-=58'; do
+  notes --set-string "external-dns.txtPrefix=${pair%=*}" < "$none"
+  require_literal "$bare"
+  require_literal "${pair##*=} characters can end up without an ownership record"
+done
+for pair in -edns=52 '-%{record_type}-edns.x=52' '-edns.%{record_type}=58'; do
+  notes --set-string 'external-dns.txtPrefix=' --set-string "external-dns.txtSuffix=${pair%=*}" < "$none"
+  require_literal "${pair##*=} characters can end up without an ownership record"
+done
+
 # The ownership record of an AAAA reads as that of an A when nothing, or only the
 # letter a, is between the record type and the host name. Any other text is safe.
 ambiguous='NOTE: this txtPrefix or txtSuffix has no -, . or _ between'
@@ -484,6 +572,7 @@ done
 for value in '%{record_type}-dns' 'a%{record_type}-dns' 'A%{record_type}-dns' '%{record_type}'; do
   notes --set-string 'external-dns.txtPrefix=' --set-string "external-dns.txtSuffix=$value" < "$none"
   require_literal "$ambiguous"
+  require_literal 'wwwaaa'
 done
 for value in '%{record_type}dns' 'dns-%{record_type}-' '%{record_type}_' '%{record_type}-a' edns. ''; do
   notes --set-string "external-dns.txtPrefix=$value" < "$none"

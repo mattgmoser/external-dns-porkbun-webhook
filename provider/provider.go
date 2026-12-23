@@ -64,8 +64,12 @@ type Provider struct {
 	unsettled map[string]*unsettled // names a failed write has left open, by the name of their batch
 	lastWrite write                 // the latest request that changes the zone
 
-	rejectedMu sync.Mutex
-	rejected   map[string]error // names the latest AdjustEndpoints could not represent
+	// holdMu guards what AdjustEndpoints and OnHold need, which run without
+	// waiting for another call to finish.
+	holdMu        sync.Mutex
+	rejected      map[string]error // why the latest AdjustEndpoints could not represent a name, by every spelling
+	rejectedNames map[string]bool  // the same names, each once
+	openNames     []string         // the names in unsettled
 }
 
 // Config configures a Provider.
@@ -207,6 +211,7 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 	}
 	defer p.operation.unlock()
 
+	defer p.publishOpenNames()
 	if len(p.unsettled) > 0 {
 		zone, err := p.freshIndex(ctx)
 		if err != nil {
@@ -318,6 +323,7 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 		return fmt.Errorf("wait for the running operation: %w", err)
 	}
 	defer p.operation.unlock()
+	defer p.publishOpenNames()
 	seen := p.view
 	p.view = nil
 
@@ -354,9 +360,10 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 	if err != nil {
 		return result(fmt.Errorf("retrieve before apply: %w", err))
 	}
-	now, idx := viewOf(current), indexRecords(p.scopedRecords(current))
+	idx := indexRecords(p.scopedRecords(current))
+	drift := compareViews(seen, viewOf(current))
 	for _, batch := range ready(batches) {
-		if err := p.checkZone(&batch.changes, seen, now, &idx); err != nil {
+		if err := p.checkZone(&batch.changes, drift, &idx); err != nil {
 			batch.hold(err)
 		}
 	}
@@ -392,18 +399,17 @@ func outlive(parent context.Context, extra time.Duration) (context.Context, cont
 
 // checkZone compares the plan for one name with the zone as it is now, before
 // anything is written.
-func (p *Provider) checkZone(changes *plan.Changes, seen, now zoneView, idx *index) error {
-	if seen == nil { // ExternalDNS did not read the zone since the last batch
-		if err := idx.checkClaims(changes); err != nil {
-			return err
-		}
-	} else if err := seen.unchanged(now, changes); err != nil {
+func (p *Provider) checkZone(changes *plan.Changes, drift *drift, idx *index) error {
+	if err := drift.check(changes, idx); err != nil {
 		return err
 	}
 	if err := idx.checkReadable(changes); err != nil {
 		return err
 	}
 	if err := idx.checkOwner(changes); err != nil {
+		return err
+	}
+	if err := idx.checkMissingOwnership(changes); err != nil {
 		return err
 	}
 	return p.checkCNAMEConflict(changes, idx)
@@ -444,9 +450,10 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 	oldPrimaries, oldOwnership := splitOwnership(batch.changes.Delete)
 	newPrimaries, newOwnership := splitOwnership(batch.changes.Create)
 
-	sort.SliceStable(oldPrimaries, func(i, j int) bool {
-		return oldPrimaries[i].RecordType != endpoint.RecordTypeA && oldPrimaries[j].RecordType == endpoint.RecordTypeA
-	})
+	// What most clients need comes first and goes last, so that a refusal or an
+	// outage halfway does not leave them without an answer.
+	slices.SortStableFunc(newPrimaries, func(a, b *endpoint.Endpoint) int { return typeRank(a) - typeRank(b) })
+	slices.SortStableFunc(oldPrimaries, func(a, b *endpoint.Endpoint) int { return typeRank(b) - typeRank(a) })
 	var obsolete []string
 	for _, ep := range oldPrimaries {
 		for _, target := range sortedMapKeys(uniqueStrings(ep.Targets)) {
@@ -493,6 +500,19 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 		}
 	}
 	return nil
+}
+
+// typeRank orders record types by how many clients depend on them.
+func typeRank(ep *endpoint.Endpoint) int {
+	switch ep.RecordType {
+	case endpoint.RecordTypeA:
+		return 0
+	case endpoint.RecordTypeAAAA:
+		return 1
+	case endpoint.RecordTypeCNAME:
+		return 2
+	}
+	return 3
 }
 
 // applyDeletes removes one name's records. The TXT registry sends deletes as
@@ -731,7 +751,8 @@ func registryUpdatePairs(oldEndpoints, newEndpoints []*endpoint.Endpoint) ([]reg
 // plan nothing but the deletion of the record that is live today. So
 // ApplyChanges refuses every change to a remembered name, whatever it is.
 func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
-	rejected := map[string]error{}
+	rejected := map[string]error{} // by every spelling
+	names := map[string]bool{}     // the same, once per name
 	addressed := map[string]bool{} // names with an address that can be published
 	unsupported := map[string]error{}
 	for _, ep := range eps {
@@ -751,8 +772,7 @@ func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoi
 		err := p.adjustEndpoint(&adjusted, canonicalDNSName(ep.DNSName))
 		if err == nil {
 			*ep = adjusted
-			switch ep.RecordType {
-			case endpoint.RecordTypeA, endpoint.RecordTypeAAAA, endpoint.RecordTypeCNAME:
+			if isAddress(ep.RecordType) {
 				addressed[key] = true
 			}
 			continue
@@ -760,6 +780,7 @@ func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoi
 		log.WithFields(log.Fields{
 			"name": ep.DNSName, "type": ep.RecordType, "resource": ep.Labels[endpoint.ResourceLabelKey],
 		}).WithError(err).Warn("endpoint cannot be published at Porkbun; its DNS name will be left as it is")
+		names[key] = true
 		for _, spelling := range spellings(ep.DNSName) {
 			rejected[spelling] = err
 		}
@@ -777,22 +798,51 @@ func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoi
 		if p.logged.first("type " + name + " " + err.Error()) {
 			log.WithField("name", name).WithError(err).Warn("this name asks for a record type that Porkbun does not have, and for no address; it will be left as it is")
 		}
+		names[plannerKey(name)] = true
 		for _, spelling := range spellings(name) {
 			rejected[spelling] = err
 		}
 	}
-	p.rejectedMu.Lock()
-	p.rejected = rejected
-	p.rejectedMu.Unlock()
+	p.holdMu.Lock()
+	p.rejected, p.rejectedNames = rejected, names
+	p.holdMu.Unlock()
 	return eps, nil
+}
+
+// OnHold counts the DNS names that the provider refuses to change at the moment:
+// those with an endpoint it cannot publish, those a failed write has left open,
+// and others, which a batch has just held. ExternalDNS drops some endpoints and
+// then has nothing to change, so not every name on hold shows up in a batch.
+func (p *Provider) OnHold(others ...HeldName) int {
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
+	names := maps.Clone(p.rejectedNames)
+	if names == nil {
+		names = map[string]bool{}
+	}
+	for _, name := range p.openNames {
+		names[name] = true
+	}
+	for _, other := range others {
+		names[other.Name] = true
+	}
+	return len(names)
+}
+
+// publishOpenNames makes the names that are not settled available to OnHold,
+// which must not wait for a running batch.
+func (p *Provider) publishOpenNames() {
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
+	p.openNames = slices.Collect(maps.Keys(p.unsettled))
 }
 
 // holdRejected holds every name for which the latest AdjustEndpoints got an
 // endpoint it could not represent. ExternalDNS calls it in every cycle, before
 // ApplyChanges.
 func (p *Provider) holdRejected(batches []*nameBatch) {
-	p.rejectedMu.Lock()
-	defer p.rejectedMu.Unlock()
+	p.holdMu.Lock()
+	defer p.holdMu.Unlock()
 	for _, batch := range batches {
 		if err, ok := p.rejected[batch.name]; ok {
 			batch.hold(fmt.Errorf("an endpoint for this name cannot be published: %w", err))
@@ -870,11 +920,12 @@ func (p *Provider) convergeTarget(
 		if p.dryRun {
 			return idx.replace(dryRunRecordID(ep, target), ep.DNSName, in)
 		}
-		p.lastWrite = write{key: recordKey{ep.DNSName, ep.RecordType, target}}
+		p.lastWrite = write{key: recordKey{ep.DNSName, ep.RecordType, target}, input: in}
 		id, err := p.client.Create(ctx, p.domain, in)
 		if err != nil {
 			return err
 		}
+		log.WithFields(log.Fields{"name": ep.DNSName, "type": in.Type, "id": id}).Debug("created")
 		return idx.replace(id, ep.DNSName, in)
 	}
 
@@ -1033,7 +1084,7 @@ func (p *Provider) replaceRecord(ctx context.Context, ep *endpoint.Endpoint, tar
 		"target": target, "id": id, "ttl": in.TTL, "dry_run": p.dryRun,
 	}).Info("apply")
 	if !p.dryRun {
-		p.lastWrite = write{id: id, key: recordKey{ep.DNSName, ep.RecordType, target}}
+		p.lastWrite = write{id: id, key: recordKey{ep.DNSName, ep.RecordType, target}, input: in}
 		if err := p.client.Edit(ctx, p.domain, id, in); err != nil {
 			return err
 		}
@@ -1064,6 +1115,11 @@ func managedType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// isAddress reports whether records of a type make a name resolve.
+func isAddress(recType string) bool {
+	return recType == endpoint.RecordTypeA || recType == endpoint.RecordTypeAAAA || recType == endpoint.RecordTypeCNAME
 }
 
 func managedEndpointType(t string) bool {
@@ -1232,20 +1288,21 @@ func (i *index) checkReadable(changes *plan.Changes) error {
 	return nil
 }
 
-// zoneView describes the records of every DNS name in the zone, to tell whether
-// a name has changed between two reads. It covers all record types, managed or
-// not. TTLs are left out: a plan does no harm if only those have changed.
+// zoneView lists the records of every DNS name in the zone, to tell whether a
+// name has changed between two reads. It covers all record types, managed or not,
+// and tells a record from a later one with the same content. TTLs are left out: a
+// plan does no harm if only those have changed.
 type zoneView map[string][]string
 
 func viewOf(records []porkbun.Record) zoneView {
 	lines := zoneView{}
 	for _, r := range records {
 		name := canonicalDNSName(r.Name)
-		line := r.Type + " " + r.Content
+		content := r.Content
 		if r.Prio != "" && r.Prio != "0" {
-			line = r.Type + " " + r.Prio + " " + r.Content
+			content = r.Prio + " " + content
 		}
-		lines[name] = append(lines[name], line)
+		lines[name] = append(lines[name], fmt.Sprintf("%s %s (#%s)", r.Type, content, r.ID))
 	}
 	for _, of := range lines {
 		sort.Strings(of)
@@ -1253,31 +1310,62 @@ func viewOf(records []porkbun.Record) zoneView {
 	return lines
 }
 
-// unchanged returns an error if a name in the plan, or one of its ownership
-// records, no longer has the records that ExternalDNS was told about. The view
+// drift is what has changed in the zone since ExternalDNS read it. The view
 // behind a plan can be a minute old or more, long enough for a person or another
 // controller to step in. Acting on it could then delete or adopt a record that is
-// not ExternalDNS's. The name is planned again from a fresh read in the next
-// cycle, so this only ever delays a change.
+// not ExternalDNS's. A name that has changed is planned again from a fresh read
+// in the next cycle, so this only ever delays a change.
 //
 // It cannot see a change made after the read. Porkbun has no conditional write
 // that would close that gap.
-func (v zoneView) unchanged(now zoneView, changes *plan.Changes) error {
+type drift struct {
+	seen, now zoneView
+	texts     []string // names whose TXT records differ
+}
+
+// compareViews returns the drift between two reads. seen is nil if ExternalDNS
+// has not read the zone since the last batch.
+func compareViews(seen, now zoneView) *drift {
+	d := &drift{seen: seen, now: now}
+	texts := func(lines []string) []string {
+		return slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return !strings.HasPrefix(line, "TXT ") })
+	}
+	for _, views := range [][2]zoneView{{seen, now}, {now, seen}} {
+		for name, lines := range views[0] {
+			if !slices.Equal(texts(lines), texts(views[1][name])) && !slices.Contains(d.texts, name) {
+				d.texts = append(d.texts, name)
+			}
+		}
+	}
+	return d
+}
+
+func (d *drift) check(changes *plan.Changes, idx *index) error {
+	primaries, ownership := splitOwnership(changes.Create)
+	if d.seen == nil {
+		if len(primaries) > len(ownership) {
+			return errors.New("ExternalDNS has not read the zone since its last change, so an ownership record that it counts on may be gone")
+		}
+		return idx.checkClaims(changes)
+	}
 	for _, ep := range allEndpoints(changes) {
-		if before, after := v[ep.DNSName], now[ep.DNSName]; !slices.Equal(before, after) {
+		if before, after := d.seen[ep.DNSName], d.now[ep.DNSName]; !slices.Equal(before, after) {
 			return fmt.Errorf("%s changed after ExternalDNS read it, from %q to %q", ep.DNSName, before, after)
 		}
 	}
-	// ExternalDNS leaves the ownership record out of a create if there is one
-	// already. If any TXT record is gone by now, it may be the one this record
-	// needs. An encrypted one does not even look like it.
-	if primaries, ownership := splitOwnership(changes.Create); len(ownership) < len(primaries) {
-		for name, before := range v {
-			for _, line := range before {
-				if strings.HasPrefix(line, "TXT ") && !slices.Contains(now[name], line) {
-					return fmt.Errorf("the TXT record %s, which may be its ownership record, has changed since ExternalDNS read it", name)
-				}
-			}
+	if len(primaries) == 0 {
+		return nil
+	}
+	// Whether ExternalDNS may create a record also depends on ownership records
+	// that the plan does not mention: those for the name's other record types, and
+	// those it leaves out because they exist. The user's prefix or suffix decides
+	// what they are called, but they contain the first label of the name that they
+	// protect. That of a wildcard name is replaced.
+	first, parent, _ := strings.Cut(primaries[0].DNSName, ".")
+	for _, name := range d.texts {
+		head, sameParent := strings.CutSuffix(name, "."+parent)
+		if sameParent && (first == "*" || strings.Contains(head, first)) {
+			return fmt.Errorf("the TXT record %s, which may be an ownership record of this name, changed after ExternalDNS read it", name)
 		}
 	}
 	return nil

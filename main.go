@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,6 +50,7 @@ func run() error {
 		return err
 	}
 	configureLogging(cfg)
+	limitMemory("/sys/fs/cgroup/memory.max")
 
 	log.WithFields(log.Fields{
 		"version":       Version,
@@ -93,6 +95,23 @@ func run() error {
 	}
 	log.Info("shutdown complete")
 	return nil
+}
+
+// limitMemory tells the garbage collector how much memory the container has.
+// Otherwise the heap may grow to twice what is in use, and the kernel ends the
+// process although it needed less. The rest is for what is not on Go's heap.
+func limitMemory(cgroupFile string) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return // the runtime has applied it
+	}
+	content, err := os.ReadFile(cgroupFile)
+	if err != nil {
+		return // not in a container
+	}
+	// "max" means no limit.
+	if limit, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64); err == nil && limit > 0 {
+		debug.SetMemoryLimit(limit / 6 * 5)
+	}
 }
 
 // ----- config -----

@@ -115,7 +115,7 @@ The chart starts with ExternalDNS's safer `upsert-only` policy. Before opting in
           value: "10"
 ```
 
-A reconciliation that would leave more names than that without an address removes none of them, still applies everything else, and reports the names as [held](#names-that-are-held). An ingress controller that restarts and briefly reports no addresses is enough to make ExternalDNS plan the removal of every record it owns.
+A reconciliation that would take away the last address of more names than that, or the last record of names without an address, removes none of them, still applies everything else, and reports the names as [held](#names-that-are-held). An ingress controller that restarts and briefly reports no addresses is enough to make ExternalDNS plan the removal of every record it owns.
 
 The chart disables automatic ServiceAccount-token mounts and explicitly projects the token only into the ExternalDNS container. The webhook sidecar therefore does not inherit the controller's Kubernetes credentials. Porkbun credentials are environment variables read at process start; after rotating the Secret, restart the Deployment so the sidecar loads the new values:
 
@@ -127,16 +127,17 @@ kubectl -n external-dns rollout restart deployment/external-dns
 
 The webhook handles each DNS name by itself. It leaves a name exactly as it is, and still applies every other change, when:
 
-- an endpoint for it is invalid, for example a malformed hostname, a CNAME with two targets or a `set-identifier` annotation, or the cluster asks for nothing but a record type Porkbun does not have;
+- an endpoint for it is invalid, for example a malformed hostname, one in Unicode instead of punycode, a CNAME with two targets or a `set-identifier` annotation, or the cluster asks for nothing but a record type Porkbun does not have;
 - Porkbun refuses one of its records, for example a CNAME beside a TXT record. In a zone that has reached Porkbun's limit of 2,500 records, that includes every new record, and a change of record type, which needs one more record for a moment;
 - its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state;
 - two ownership records name different owners for it;
+- it is new, but another owner's ownership record is already there, often one left by a cluster that no longer exists. ExternalDNS would create the name without an ownership record of its own and never update or delete it. If nothing uses that `TXT` record any more, delete it;
 - Porkbun gave no clear answer to the last change, for example because of a timeout. The name waits for up to two minutes, until it is clear whether the change took effect;
 - its deletion would exceed `MAX_DELETES`.
 
-A name also stays held when it would need a CNAME beside another record. That is the usual result of moving an Ingress from an IP address to a hostname with the default `upsert-only` policy: ExternalDNS asks for the CNAME but never removes the old address record. Delete that record in Porkbun, or use `policy: sync`.
+A name also stays held when it would need a CNAME beside another record. That is the usual result of moving an Ingress from an IP address to a hostname with the default `upsert-only` policy: ExternalDNS asks for the CNAME but never removes the old address record. Delete that record and its ownership record (by default `external-dns-a.<name>`) in Porkbun, or use `policy: sync`.
 
-ExternalDNS then logs a soft error on every cycle until the cause is fixed. The webhook container's log names each held name and the reason, and `edns_porkbun_held_names` counts them. Before `0.9.0`, one invalid annotation anywhere in the cluster made ExternalDNS exit and stopped DNS updates for every name.
+As long as it has a change for such a name, ExternalDNS logs a soft error on every cycle. The webhook container's log names each held name and the reason, and `edns_porkbun_held_names` counts them, with or without a change. A name with several targets is changed one record at a time, so if Porkbun refuses one of them, those before it have already changed. Before `0.9.0`, one invalid annotation anywhere in the cluster made ExternalDNS exit and stopped DNS updates for every name.
 
 Annotations meant for another provider, such as `webhook-*`, are ignored with a warning.
 
@@ -148,7 +149,7 @@ ExternalDNS defaults to a 15-second total webhook deadline and exits when it exp
 
 A batch that does not fit finishes over several cycles: roughly 80 to 120 new hostnames per five minutes. Every name completed by then stays, together with its ownership record. Kubernetes objects take turns, so one Ingress with thousands of hostnames does not keep the others waiting.
 
-The webhook refuses a list of more than about 35,000 hostnames in its zone, or more than about 22,000 new ones at once; a Porkbun zone has room for 2,500 records. ExternalDNS then retries, but nothing is applied until there are fewer. The webhook's log says `request body too large`; look for an Ingress with a very long host list. ExternalDNS does not apply its `batch-change-size` setting to webhook providers.
+A Porkbun zone has room for 2,500 records. The webhook refuses lists far beyond that: more than 4 MiB of names in its zone (about 35,000 short hostnames) or more than 8 MiB of changes at once (about 22,000 new ones), and fewer when host, namespace or object names are long. ExternalDNS then retries, but **nothing in the zone is applied** until the list is shorter. The webhook's log says `request body too large`; look for an Ingress with a very long host list. ExternalDNS does not apply its `batch-change-size` setting to webhook providers.
 
 ### TXT representation
 
@@ -206,7 +207,7 @@ External-DNS reconciles cluster-state into desired DNS records. For Porkbun (not
 
 ### Supported record types
 
-The provider reads and writes `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `TLSA`, `CAA`, `SSHFP`, `HTTPS`, and `SVCB`. With the TXT registry, `CAA`, `SSHFP`, `HTTPS` and `SVCB` records are effectively create-only: ExternalDNS `v0.24.0` does not recognise its own ownership records for those four types, so it never updates or deletes them. Porkbun `ALIAS` records are presented to ExternalDNS as CNAME endpoints with `providerSpecific.alias=true`; an apex CNAME is automatically stored as `ALIAS`. The chart's `external-dns-%{record_type}.` TXT prefix keeps apex ownership records inside the managed zone, and `_wildcard` replaces an otherwise invalid `*` label in wildcard ownership records, as required by the [ExternalDNS TXT registry](https://kubernetes-sigs.github.io/external-dns/latest/docs/registry/txt/). Preserve established registry settings during upgrades; changing them requires a planned migration. An established prefix without that template or without the final dot, such as `external-dns-` from chart `0.3.0`, has two limits: this release cannot manage a name equal to `PORKBUN_DOMAIN` or to a `DOMAIN_FILTER` entry, and ExternalDNS publishes a hostname whose first label is longer than about 48 characters without an ownership record, so it never updates or deletes it. MX and SRV priorities are translated between ExternalDNS's target syntax and Porkbun's separate `prio` field.
+The provider reads and writes `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `TLSA`, `CAA`, `SSHFP`, `HTTPS`, and `SVCB`. With the TXT registry, `CAA`, `SSHFP`, `HTTPS` and `SVCB` records are effectively create-only: ExternalDNS `v0.24.0` does not recognise its own ownership records for those four types, so it never updates or deletes them. Porkbun `ALIAS` records are presented to ExternalDNS as CNAME endpoints with `providerSpecific.alias=true`; an apex CNAME is automatically stored as `ALIAS`. The chart's `external-dns-%{record_type}.` TXT prefix keeps apex ownership records inside the managed zone, and `_wildcard` replaces an otherwise invalid `*` label in wildcard ownership records, as required by the [ExternalDNS TXT registry](https://kubernetes-sigs.github.io/external-dns/latest/docs/registry/txt/). Preserve established registry settings during upgrades; changing them requires a planned migration. An established prefix without that template or without the final dot, such as `external-dns-` from chart `0.3.0`, has two limits: this release cannot manage a name equal to `PORKBUN_DOMAIN` or to a `DOMAIN_FILTER` entry, and ExternalDNS publishes a hostname whose first label is longer than 44 to 48 characters, depending on the record type, without an ownership record, so it never updates or deletes it. MX and SRV priorities are translated between ExternalDNS's target syntax and Porkbun's separate `prio` field.
 
 `DNAME` is not supported because Porkbun has no such record type. A name for which the cluster asks for nothing else is [held](#names-that-are-held), so a record that it has already stays.
 
@@ -246,20 +247,23 @@ Chart `0.9.0` keeps the bundled controller and the official chart dependency of 
 | `extraArgs.txt-cache-interval`, or `EXTERNAL_DNS_TXT_CACHE_INTERVAL`, other than `0` | Remove it; it can cost a record its ownership record. The webhook has its own cache (`CACHE_TTL`) |
 | `registry: noop` with `policy: sync` | Use `registry: txt`, or `policy: upsert-only`. The combination deletes every record in scope that Kubernetes does not declare. After a move to `txt`, ExternalDNS leaves the existing records alone, because they have no ownership record. If a zone really belongs to one cluster alone, use the official chart with [`docs/external-dns-values.yaml`](docs/external-dns-values.yaml) instead |
 | `DOMAIN_FILTER` without a usable name (such as `,`), or with a name outside `PORKBUN_DOMAIN` | List names inside the zone. The webhook refuses both at startup too; `,` used to widen the scope to the whole zone |
-| `domainFilters` and `extraArgs.domain-filter` that share no name with `DOMAIN_FILTER` | Make them agree; nothing was being managed |
+| `domainFilters` and `extraArgs.domain-filter` that share no name with `DOMAIN_FILTER`, unless a regex filter replaces them | Make them agree; nothing was being managed |
 | An `env` list without the credentials, `PORKBUN_DOMAIN` or `DOMAIN_FILTER` | Repeat every entry; Helm replaces lists |
 | `extraVolumes` or `extraVolumeMounts` without the Kubernetes API token | Keep the `kube-api-access-external-dns` entries beside your own |
 | `extraArgs` as a list, or with a key that is not a plain flag name, such as `dry-run=true` | Write it as a map of flag names to values |
+| An `extraArgs` flag that the official chart already renders, such as `txt-owner-id` or `policy` | Set the value that the message names; ExternalDNS does not start when the flag is given twice |
+| `extraArgs.dry-run` as a quoted value or a list | Write `true` or `false` without quotes; ExternalDNS does not start otherwise |
+| `extraArgs.enable-legacy-annotation-prefix` with the old `annotationPrefix` | Follow [the steps for the move](#upgrading-to-externaldns-v0220); ExternalDNS does not start with both |
 | `txtOwnerId`, `txtPrefix`, `txtSuffix`, `annotationPrefix` or a `domainFilters` entry that YAML changes on the way to the controller, such as `team #1`, which arrives as `team` | Set the value that the message names; it is what the controller has been using |
 | `txtPrefix` or `txtSuffix` with whitespace around it | Remove it. ExternalDNS did not recognise its ownership records with a leading space, and picks them up again once it is gone |
-| `txtOwnerId` containing a comma, or a `txt-wildcard-replacement` that has uppercase letters or is not a string | ExternalDNS cannot read its own ownership records back with either. Inspect the existing `TXT` records before you change them |
+| `txtOwnerId` containing a comma (except with `registry: noop`), or a `txt-wildcard-replacement` that has uppercase letters or is not a string | ExternalDNS cannot read its own ownership records back with either. Inspect the existing `TXT` records before you change them |
 | Settings beside `external-dns` instead of under it, including a leftover `porkbun` block from chart `0.3.0` | Move them under `external-dns` or delete them; they were ignored. Keys that start with `x-` stay free for YAML anchors |
 
 In return, it accepts a mirror as `external-dns.image.repository`, `valueFrom` for `PORKBUN_DOMAIN` and `DOMAIN_FILTER`, and an `env` list without the two listener entries.
 
 What changes at runtime:
 
-- One invalid endpoint, or one record Porkbun refuses, no longer stops the others. Look for [held names](#names-that-are-held) after upgrading: a problem that used to crash ExternalDNS is now a soft error. If you alerted on controller restarts, alert on `edns_porkbun_held_names` as well.
+- One invalid endpoint, or one record Porkbun refuses, no longer stops the others. Look for [held names](#names-that-are-held) after upgrading: a problem that used to crash ExternalDNS is now a soft error. If you alerted on controller restarts, add the [alerts](#metrics) on soft errors and held names.
 - A changed target or record type is rewritten in place. Porkbun keeps the record's ID and notes.
 - An endpoint's `webhook-*` and `record-type` annotations, and `alias` on an address record, are ignored instead of rejected.
 - The webhook ends a batch after `APPLY_TIMEOUT` (`4m30s`). If you gave ExternalDNS a webhook deadline shorter than five minutes, set `APPLY_TIMEOUT` lower as well.
@@ -355,7 +359,7 @@ The ops side (separate port) serves:
 | Metric | Type | Description |
 |---|---|---|
 | `edns_porkbun_ready` | gauge | 1 if creds + connectivity good |
-| `edns_porkbun_held_names` | gauge | Names the latest reconciliation left alone; see [Names that are held](#names-that-are-held) |
+| `edns_porkbun_held_names` | gauge | Names the webhook refuses to change at the moment; see [Names that are held](#names-that-are-held) |
 | `edns_porkbun_apply_errors_total` | counter | Batches that failed, held a name, or were refused as too large or unreadable |
 | `edns_porkbun_api_requests_total{operation,outcome}` | counter | Requests sent to Porkbun, retries included. `outcome` is `success`, `rejected`, `rate_limited`, `failed` or `canceled` |
 | `edns_porkbun_endpoints` | gauge | Currently advertised endpoints |
@@ -365,9 +369,14 @@ The ops side (separate port) serves:
 
 The bundled official ExternalDNS chart can add the webhook endpoint to its `ServiceMonitor`; set `external-dns.serviceMonitor.enabled=true` when Prometheus Operator is configured to discover that namespace.
 
-These two alerts cover most problems:
+These alerts cover most problems. The first metric comes from ExternalDNS itself, on its own port, and also covers a key that may read but not write, and a list of hostnames that is too long:
 
 ```yaml
+- alert: ExternalDNSNotApplying
+  expr: external_dns_controller_consecutive_soft_errors > 0
+  for: 15m
+  annotations:
+    summary: ExternalDNS could not apply all changes; the webhook container's log says why
 - alert: PorkbunNamesHeld
   expr: edns_porkbun_held_names > 0
   for: 15m

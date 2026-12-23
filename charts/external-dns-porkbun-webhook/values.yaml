@@ -43,7 +43,7 @@ external-dns:
         pullPolicy: IfNotPresent
       # Helm replaces lists instead of merging them, so an override of env has to
       # repeat every entry. Two more settings are available:
-      #   MAX_DELETES    most names one reconciliation may delete, "0" for no
+      #   MAX_DELETES    most names one reconciliation may remove, "0" for no
       #                  limit; worth setting before you choose policy: sync
       #   APPLY_TIMEOUT  longest time for one batch of changes, "4m30s"; keep it
       #                  25 seconds or more below the two timeouts in extraArgs

@@ -236,10 +236,14 @@ func (c *Client) Retrieve(ctx context.Context, domain string) ([]Record, error) 
 	if err := checkStatus(resp.baseResponse); err != nil {
 		return nil, err
 	}
-	if !resp.Records.found {
-		return nil, errors.New("porkbun api: the reply lists no records, not even an empty list")
-	}
 	return resp.Records.records, nil
+}
+
+func (r *retrieveResponse) complete() error {
+	if !r.Records.found {
+		return errors.New("the reply lists no records, not even an empty list")
+	}
+	return nil
 }
 
 // RecordInput is the body of a create/edit-record call.
@@ -276,6 +280,13 @@ func (c *Client) Create(ctx context.Context, domain string, in RecordInput) (str
 		return "", err
 	}
 	return resp.ID.String(), nil
+}
+
+func (r *createResponse) complete() error {
+	if r.ID == "" {
+		return errors.New("the reply does not name the new record")
+	}
+	return nil
 }
 
 // Edit replaces a record by ID.
@@ -371,8 +382,9 @@ func (c *Client) do(ctx context.Context, path string, body any, out any) error {
 		return fmt.Errorf("generating idempotency key: %w", err)
 	}
 
-	// Every attempt carries the same idempotency key, so a final answer to any
-	// of them settles the request. Without one, it may still be under way.
+	// Every attempt carries the same idempotency key, so a success settles the
+	// request. After an attempt without a clear answer, a refusal does not: it may
+	// be about the repetition alone, and the first attempt may still be under way.
 	uncertain := false
 	fail := func(err error) error {
 		if uncertain {
@@ -404,7 +416,7 @@ func (c *Client) do(ctx context.Context, path string, body any, out any) error {
 		case !errors.As(err, &apiErr):
 			uncertain = true // sent, but no usable reply
 		case !apiErr.Retryable:
-			return err // final
+			return fail(err)
 		case apiErr.HTTPStatus != http.StatusTooManyRequests:
 			uncertain = true // failed part-way, or still running
 		}
@@ -611,6 +623,11 @@ func (c *Client) doOnce(ctx context.Context, path string, body any, out any, ide
 		}
 		if warnings := base.warningText(); len(warnings) > 0 && c.onWarnings != nil {
 			c.onWarnings(warnings)
+		}
+	}
+	if response, ok := responseTarget.(interface{ complete() error }); ok {
+		if err := response.complete(); err != nil {
+			return transientDecodeError(ctx, err)
 		}
 	}
 	commitResponse()

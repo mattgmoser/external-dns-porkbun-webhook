@@ -36,7 +36,9 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: One invalid annotation, or one oversized Ingress, in any namespace no longer crash-loops ExternalDNS and stops DNS updates for the whole cluster; only the offending name is held and reported
+      description: One invalid annotation in any namespace no longer crash-loops ExternalDNS and stops DNS updates for the whole cluster; only the offending name is held and reported
+    - kind: security
+      description: An Ingress with a very long list of hostnames no longer crash-loops ExternalDNS; above 8 MiB of changes at once, or 4 MiB of names in the zone, nothing is applied until the list is shorter
     - kind: security
       description: Refuse ExternalDNS's --dry-run flag without the webhook's DRY_RUN; ExternalDNS ignores the flag for webhook providers and writes every change, deletes included
     - kind: security
@@ -50,7 +52,7 @@ annotations:
     - kind: fixed
       description: The documented move to the annotation prefix external-dns.kubernetes.io/ no longer deletes records under policy sync
     - kind: added
-      description: MAX_DELETES, a limit on how many names one reconciliation may delete, and metrics for held names and Porkbun requests
+      description: MAX_DELETES, a limit on how many names one reconciliation may remove, and metrics for held names and Porkbun requests
     - kind: changed
       description: The chart refuses settings that lose records or cannot work, and accepts a mirrored controller image; see the README section on upgrading to chart 0.9.0
   artifacthub.io/images: |

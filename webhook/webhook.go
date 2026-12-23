@@ -79,6 +79,9 @@ type Provider interface {
 	// leaves the others out of AdjustEndpoints, and for a name that only the
 	// filter matches, ExternalDNS would then plan to delete the live record.
 	Manages(name string) bool
+	// OnHold counts the DNS names that the provider refuses to change right now,
+	// together with others.
+	OnHold(others ...providerimpl.HeldName) int
 	// Ready returns nil when the zone can be read, and an error matching
 	// provider.ErrBusy when a write in progress prevents the check.
 	Ready(ctx context.Context) error
@@ -334,6 +337,14 @@ func (s *Server) applyChanges(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected webhook media type", http.StatusUnsupportedMediaType)
 		return
 	}
+	// ExternalDNS's deadline runs from the start of the request, so reading it
+	// counts as well.
+	ctx := r.Context()
+	if s.cfg.ApplyTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.ApplyTimeout)
+		defer cancel()
+	}
 	changes, err := decodeChanges(http.MaxBytesReader(w, r.Body, maxChangesBytes))
 	if err != nil {
 		s.metrics.applyErrors.Add(1)
@@ -341,18 +352,12 @@ func (s *Server) applyChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.metrics.ObserveChanges(len(changes.Create), len(changes.UpdateNew), len(changes.Delete))
-	ctx := r.Context()
-	if s.cfg.ApplyTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.cfg.ApplyTimeout)
-		defer cancel()
-	}
 	err = s.cfg.Provider.ApplyChanges(ctx, changes)
 	var heldErr *providerimpl.HeldError
 	if errors.As(err, &heldErr) {
-		s.metrics.SetHeldNames(len(heldErr.Names))
+		s.metrics.SetHeldNames(s.cfg.Provider.OnHold(heldErr.Names...))
 	} else if err == nil {
-		s.metrics.SetHeldNames(0)
+		s.metrics.SetHeldNames(s.cfg.Provider.OnHold())
 	}
 	if err != nil {
 		log.WithError(err).Error("ApplyChanges failed")
@@ -397,11 +402,11 @@ func (s *Server) handleAdjust(w http.ResponseWriter, r *http.Request) {
 	}
 	// ExternalDNS calls this once per reconciliation, and calls ApplyChanges
 	// afterwards only if there is something to change. So if the previous one
-	// ended without ApplyChanges, no name is held any more, for example because
-	// the offending Ingress was deleted. A failure above ends a reconciliation
-	// too, and says nothing about names.
+	// ended without ApplyChanges, no batch holds a name any more, for example
+	// because the offending Ingress was deleted. A failure above ends a
+	// reconciliation too, and says nothing about names.
 	if !s.applied.Swap(false) {
-		s.metrics.SetHeldNames(0)
+		s.metrics.SetHeldNames(s.cfg.Provider.OnHold())
 	}
 	w.Header().Set("Content-Type", MediaType)
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(size), 10))
