@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -621,6 +620,9 @@ func TestTypeChangeNeverLeavesNameWithoutRecord(t *testing.T) {
 		{"round robin to CNAME", []*endpoint.Endpoint{address("192.0.2.1", "192.0.2.2", "192.0.2.3")}, []*endpoint.Endpoint{cname}, []string{"CNAME lb.example.net"}, []string{"cname"}},
 		{"dual stack to CNAME", []*endpoint.Endpoint{address("192.0.2.1"), v6}, []*endpoint.Endpoint{cname}, []string{"CNAME lb.example.net"}, []string{"cname"}},
 		{"address to ALIAS", []*endpoint.Endpoint{address("192.0.2.1", "192.0.2.2")}, []*endpoint.Endpoint{alias}, []string{"ALIAS lb.example.net"}, []string{"cname"}},
+		{"one address to ALIAS", []*endpoint.Endpoint{address("192.0.2.1")}, []*endpoint.Endpoint{alias}, []string{"ALIAS lb.example.net"}, []string{"cname"}},
+		{"dual stack to ALIAS", []*endpoint.Endpoint{address("192.0.2.1", "192.0.2.2"), v6}, []*endpoint.Endpoint{alias}, []string{"ALIAS lb.example.net"}, []string{"cname"}},
+		{"ALIAS to dual stack", []*endpoint.Endpoint{alias}, []*endpoint.Endpoint{address("192.0.2.1", "192.0.2.2"), v6}, []string{"A 192.0.2.1", "A 192.0.2.2", "AAAA 2001:db8::1"}, []string{"a", "aaaa"}},
 		{"CNAME to address", []*endpoint.Endpoint{cname}, []*endpoint.Endpoint{address("192.0.2.1")}, []string{"A 192.0.2.1"}, []string{"a"}},
 		{"CNAME to dual stack", []*endpoint.Endpoint{cname}, []*endpoint.Endpoint{address("192.0.2.1", "192.0.2.2"), v6}, []string{"A 192.0.2.1", "A 192.0.2.2", "AAAA 2001:db8::1"}, []string{"a", "aaaa"}},
 		{"IPv4 to IPv6", []*endpoint.Endpoint{address("192.0.2.1")}, []*endpoint.Endpoint{v6}, []string{"AAAA 2001:db8::1"}, []string{"aaaa"}},
@@ -701,7 +703,13 @@ func TestTypeChangeKeepsIPv4Answered(t *testing.T) {
 	v6 := endpoint.NewEndpoint(name, endpoint.RecordTypeAAAA, "2001:db8::1")
 	text := endpoint.NewEndpoint(name, endpoint.RecordTypeTXT, "text")
 	cname := endpoint.NewEndpoint(name, endpoint.RecordTypeCNAME, "lb.example.net")
+	alias := cname.DeepCopy()
+	alias.SetProviderSpecificProperty(providerSpecificAlias, "true")
 	for _, tt := range []struct{ from, to []*endpoint.Endpoint }{
+		{[]*endpoint.Endpoint{v4, v6, text}, []*endpoint.Endpoint{alias}},
+		{[]*endpoint.Endpoint{v4, v6}, []*endpoint.Endpoint{text, alias}},
+		{[]*endpoint.Endpoint{text, alias}, []*endpoint.Endpoint{v6, v4}},
+		{[]*endpoint.Endpoint{alias}, []*endpoint.Endpoint{text, v4}},
 		{[]*endpoint.Endpoint{cname}, []*endpoint.Endpoint{v4, v6, text}},
 		{[]*endpoint.Endpoint{cname}, []*endpoint.Endpoint{text, v6, v4}},
 		{[]*endpoint.Endpoint{v4, v6, text}, []*endpoint.Endpoint{cname}},
@@ -714,7 +722,7 @@ func TestTypeChangeKeepsIPv4Answered(t *testing.T) {
 		}
 		fake.afterMutation = func(records map[string]porkbun.Record) {
 			for _, r := range records {
-				if r.Name == name && (r.Type == "A" || r.Type == "CNAME") {
+				if r.Name == name && (r.Type == "A" || r.Type == "CNAME" || r.Type == "ALIAS") {
 					return
 				}
 			}
@@ -734,7 +742,10 @@ func TestTypeChangeKeepsIPv4Answered(t *testing.T) {
 // every cycle, so it must not cost requests or churn ownership records.
 func TestLastingCNAMEConflictCostsNoWrites(t *testing.T) {
 	cname := endpoint.NewEndpoint("app.example.com", endpoint.RecordTypeCNAME, "lb.example.net")
+	alias := cname.DeepCopy()
+	alias.SetProviderSpecificProperty(providerSpecificAlias, "true")
 	address := endpoint.NewEndpoint("app.example.com", endpoint.RecordTypeA, "192.0.2.1")
+	text := endpoint.NewEndpoint("app.example.com", endpoint.RecordTypeTXT, "text")
 	for name, tt := range map[string]struct {
 		existing porkbun.Record
 		desired  *endpoint.Endpoint
@@ -745,6 +756,13 @@ func TestLastingCNAMEConflictCostsNoWrites(t *testing.T) {
 		"address beside a CNAME":  {porkbun.Record{Type: "CNAME", Content: "old.example.net"}, address, true},
 		"address beside text":     {porkbun.Record{Type: "TXT", Content: "proof"}, address, false},
 		"CNAME already there":     {porkbun.Record{Type: "CNAME", Content: "lb.example.net"}, cname, false},
+		"ALIAS beside IPv4":       {porkbun.Record{Type: "A", Content: "192.0.2.1"}, alias, true},
+		"ALIAS beside IPv6":       {porkbun.Record{Type: "AAAA", Content: "2001:db8::1"}, alias, true},
+		"ALIAS beside a CNAME":    {porkbun.Record{Type: "CNAME", Content: "old.example.net"}, alias, true},
+		"ALIAS beside an ALIAS":   {porkbun.Record{Type: "ALIAS", Content: "old.example.net"}, alias, true},
+		"ALIAS beside text":       {porkbun.Record{Type: "TXT", Content: "proof"}, alias, false},
+		"address beside an ALIAS": {porkbun.Record{Type: "ALIAS", Content: "old.example.net"}, address, true},
+		"text beside an ALIAS":    {porkbun.Record{Type: "ALIAS", Content: "old.example.net"}, text, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake := newFakePorkbun()
@@ -926,12 +944,8 @@ func TestStalePlanIsHeldAndPlannedAgain(t *testing.T) {
 				t.Errorf("ownership = %v, want %v", got, wantOwner)
 			}
 
-			// The next cycle plans from a fresh view and settles without a hold, unless
-			// the new record would belong to the other controller.
-			err = reconcile(t, reg, desired...)
-			if !tt.exists && slices.Contains(wantOwner, "TXT "+foreign) {
-				assertHeld(t, err, name)
-			} else if err != nil {
+			// The next cycle plans from a fresh view and settles without a hold.
+			if err := reconcile(t, reg, desired...); err != nil {
 				t.Errorf("next cycle: %v", err)
 			}
 		})
