@@ -19,7 +19,9 @@ Porkbun isn't built into upstream External-DNS, and the existing community webho
 - **Health and readiness probes** with credential and zone-access validation
 - **Conservatively rate limited** - serializes Porkbun API calls with a safe minimum gap
 - **Retry-safe writes** - idempotency keys plus bounded retries prevent duplicates after ambiguous failures
-- **Complete Porkbun DNS type coverage** - including priority-aware MX/SRV and ALIAS interoperability
+- **One bad name stays one bad name** - an invalid hostname or a record Porkbun refuses is left alone and reported, while every other name is still updated
+- **No gap when a target changes** - records are rewritten in place, so a name keeps resolving throughout
+- **Broad DNS type coverage** - including priority-aware MX/SRV and ALIAS interoperability
 - **Dry-run mode** for safe testing
 - **Distroless container** (small, runs as nonroot)
 - **Domain filter scoping** - narrow what the webhook can touch
@@ -32,7 +34,13 @@ The supported chart wraps the **official ExternalDNS chart** and configures this
 
 Start by creating a namespace and an existing Secret. Avoid putting API keys in Helm values: Helm stores release values in the cluster and command-line values can remain in shell history.
 
-Use a dedicated Porkbun API key and restrict it to the managed domain in [Porkbun's API key settings](https://porkbun.com/account/api). If the cluster has a stable egress address, add an IP restriction too. Porkbun documents both restrictions as per-key controls, so they limit the credential's blast radius independently of Kubernetes.
+Use a dedicated Porkbun API key and restrict it in [Porkbun's API key settings](https://porkbun.com/account/api):
+
+- **Permissions: DNS only.** Reading is always included. Without this restriction a leaked key can also change the domain's nameservers, download its certificate's private key and spend the account's credit. The webhook only reads, creates, edits and deletes DNS records.
+- **Domain:** the managed zone.
+- **IP address:** the cluster's egress address, if it is stable. `api.porkbun.com` also has IPv6 addresses, so include the cluster's IPv6 prefix if its Pods have IPv6 egress.
+
+Porkbun answers with `LOGIN_EMAIL_PROTECTED` when a key restricted like this tries to change the server that receives mail for the account's own login address. The webhook leaves that one name alone and logs it.
 
 ```sh
 kubectl create namespace external-dns --dry-run=client -o yaml | kubectl apply -f -
@@ -42,44 +50,104 @@ kubectl -n external-dns create secret generic porkbun-creds \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-Add the repository and export the chart's version-pinned values:
+Write a values file that holds only your own settings. Everything else, including both image versions, then comes from the chart and moves with it on every upgrade:
 
-```sh
-helm repo add edns-porkbun https://mattgmoser.github.io/external-dns-porkbun-webhook
-helm repo update
-helm show values edns-porkbun/external-dns-porkbun-webhook \
-  --version 0.8.0 > external-dns-porkbun-values.yaml
+```yaml
+# external-dns-porkbun-values.yaml
+external-dns:
+  provider:
+    webhook:
+      # Helm replaces lists instead of merging them: this list is complete.
+      env:
+        - name: PORKBUN_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: porkbun-creds
+              key: PORKBUN_API_KEY
+        - name: PORKBUN_SECRET_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: porkbun-creds
+              key: PORKBUN_SECRET_API_KEY
+        - name: PORKBUN_DOMAIN
+          value: example.com
+        - name: DOMAIN_FILTER
+          value: example.com
+        - name: LOG_FORMAT
+          value: json
+  domainFilters:
+    - example.com
+  txtOwnerId: my-cluster
+  # The chart's defaults, written out so that a later default cannot change what
+  # this release owns, sees or deletes.
+  txtPrefix: external-dns-%{record_type}.
+  annotationPrefix: external-dns.alpha.kubernetes.io/
+  policy: upsert-only
 ```
 
-Change all of these in `external-dns-porkbun-values.yaml` before installing:
+Change these before installing:
 
 - Secret name if you did not use `porkbun-creds`
-- `PORKBUN_DOMAIN`, `DOMAIN_FILTER`, and `domainFilters`
-- `txtOwnerId` to a stable, unique cluster identifier
-- `txtPrefix` if another ExternalDNS instance already owns records in the zone
-- `txt-wildcard-replacement` if `_wildcard` is a real first label in the zone
+- `PORKBUN_DOMAIN`, the Porkbun zone. One release manages one zone; install another release, with its own `txtOwnerId`, for another zone
+- `DOMAIN_FILTER` and `domainFilters`, the names to manage inside that zone
+- `txtOwnerId` to a stable identifier that no other cluster uses for this zone
+
+Change `external-dns.txtPrefix` if this zone already has ExternalDNS ownership records with another prefix, and set `external-dns.extraArgs.txt-wildcard-replacement` if `_wildcard` is a real first label in the zone. A controller that ran without a prefix has to be carried over as `txtPrefix: ""`. With the wrong prefix ExternalDNS does not recognise its records: it reports that everything is up to date and never updates them. `helm show values edns-porkbun/external-dns-porkbun-webhook --version 0.9.0` lists every default.
+
+A new Porkbun domain usually points its bare name and `*` at Porkbun's parking page (`pixie.porkbun.com`). ExternalDNS never takes over a record it did not create, so delete those two in Porkbun first if it should manage either name.
 
 Never change `txtOwnerId`, `txtPrefix`, or `txt-wildcard-replacement` casually after ExternalDNS has created records; those fields are its ownership boundary. If this is an upgrade, preserve the values already used by the cluster. For a new installation, the `_wildcard` default keeps generated ownership records valid; choose a different stable token if it could collide with a real first label.
 
 ```sh
+helm repo add edns-porkbun https://mattgmoser.github.io/external-dns-porkbun-webhook
+helm repo update
 helm upgrade --install external-dns \
   edns-porkbun/external-dns-porkbun-webhook \
-  --version 0.8.0 \
+  --version 0.9.0 \
   --namespace external-dns \
   --values external-dns-porkbun-values.yaml
 ```
 
-The example starts with ExternalDNS's safer `upsert-only` policy. Review the plan and ownership TXT records before opting into `sync`, which also deletes records no longer desired by Kubernetes.
+The chart starts with ExternalDNS's safer `upsert-only` policy. Before opting into `sync`, which also deletes records Kubernetes no longer asks for, rehearse it with [`DRY_RUN`](#rehearsing-a-change), and consider a limit on deletions:
 
-The example disables automatic ServiceAccount-token mounts and explicitly projects the token only into the ExternalDNS container. The webhook sidecar therefore does not inherit the controller's Kubernetes credentials. Porkbun credentials are environment variables read at process start; after rotating the Secret, restart the Deployment so the sidecar loads the new values:
+```yaml
+        - name: MAX_DELETES   # in the env list above
+          value: "10"
+```
+
+A reconciliation that would leave more names than that without an address removes none of them, still applies everything else, and reports the names as [held](#names-that-are-held). An ingress controller that restarts and briefly reports no addresses is enough to make ExternalDNS plan the removal of every record it owns.
+
+The chart disables automatic ServiceAccount-token mounts and explicitly projects the token only into the ExternalDNS container. The webhook sidecar therefore does not inherit the controller's Kubernetes credentials. Porkbun credentials are environment variables read at process start; after rotating the Secret, restart the Deployment so the sidecar loads the new values:
 
 ```sh
 kubectl -n external-dns rollout restart deployment/external-dns
 ```
 
+### Names that are held
+
+The webhook handles each DNS name by itself. It leaves a name exactly as it is, and still applies every other change, when:
+
+- an endpoint for it is invalid, for example a malformed hostname, a CNAME with two targets or a `set-identifier` annotation, or the cluster asks for nothing but a record type Porkbun does not have;
+- Porkbun refuses one of its records, for example a CNAME beside a TXT record;
+- its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state;
+- Porkbun gave no clear answer to the last change, for example because of a timeout. The name waits for up to two minutes, until it is clear whether the change took effect;
+- its deletion would exceed `MAX_DELETES`.
+
+A name also stays held when it would need a CNAME beside another record. That is the usual result of moving an Ingress from an IP address to a hostname with the default `upsert-only` policy: ExternalDNS asks for the CNAME but never removes the old address record. Delete that record in Porkbun, or use `policy: sync`.
+
+ExternalDNS then logs a soft error on every cycle until the cause is fixed. The webhook container's log names each held name and the reason, and `edns_porkbun_held_names` counts them. Before `0.9.0`, one invalid annotation anywhere in the cluster made ExternalDNS exit and stopped DNS updates for every name.
+
+Annotations meant for another provider, such as `webhook-*`, are ignored with a warning.
+
+Do not set ExternalDNS's `--txt-cache-interval` with this webhook; the chart refuses it. With that cache, ExternalDNS can recreate a record without its ownership record and then never updates or deletes it, and it does not retry a held or failed change until the interval ends. The webhook has its own short cache (`CACHE_TTL`).
+
 ### Webhook timeouts and large changes
 
-ExternalDNS defaults to a 15-second total webhook deadline, while Porkbun operations are serialized and a plan can easily contain hundreds of changes. The canonical values use a five-minute total deadline (`30s` + `4m30s`); this covers roughly 200 single-record mutations at the conservative request rate, while ordinary reconciliations complete much sooner. Multi-target changes or retries can still exceed that budget. ExternalDNS v0.23 does not apply its generic `batch-change-size` setting to webhook providers, so that flag cannot safely shorten this bound. Stage unusually large migrations and watch both containers' logs rather than setting an unbounded timeout.
+ExternalDNS defaults to a 15-second total webhook deadline and exits when it expires. Porkbun operations are serialized, more than a second apart, and a new hostname takes two of them. The chart therefore gives ExternalDNS five minutes (`30s` + `4m30s`), and the webhook ends a batch itself after `APPLY_TIMEOUT` (`4m30s`), which ExternalDNS retries. Keep `APPLY_TIMEOUT` at least 25 seconds below ExternalDNS's total if you change either.
+
+A batch that does not fit finishes over several cycles: roughly 80 to 120 new hostnames per five minutes. Every name completed by then stays, together with its ownership record. Kubernetes objects take turns, so one Ingress with thousands of hostnames does not keep the others waiting.
+
+The webhook refuses a list of more than about 35,000 hostnames in its zone, or more than about 22,000 new ones at once; a Porkbun zone has room for 2,500 records. ExternalDNS then retries, but nothing is applied until there are fewer. The webhook's log says `request body too large`; look for an Ingress with a very long host list. ExternalDNS does not apply its `batch-change-size` setting to webhook providers.
 
 ### TXT representation
 
@@ -89,12 +157,12 @@ Porkbun stores TXT content as one unquoted string. The webhook removes one match
 
 Chart `0.3.0` and earlier deployed only the webhook in a separate Pod and exposed its unauthenticated mutation API through a ClusterIP Service. Those immutable releases remain available for history and are unsupported; `0.3.0` is explicitly marked deprecated. Chart `0.4.0` replaces that topology with the official ExternalDNS chart and the same-Pod sidecar described above, so the latest Artifact Hub package is active again without weakening the security boundary.
 
-Do not use the generic install command above to migrate an existing standalone-chart release. First preserve the separately managed controller's `txtOwnerId`, `txtPrefix`, `txt-wildcard-replacement`, domain filters, and policy. If the old chart created credentials from inline `porkbun.apiKey` values, create an independently managed Secret under a different name before uninstalling or upgrading it—preferably with a rotated Porkbun key—and point the new values at that name. Reusing the legacy Secret name does not protect it: either operation removes that chart-owned Secret from the release. If the old chart used `porkbun.existingSecret`, verify that Secret still exists and is not owned by the legacy Helm release.
+Do not use the generic install command above to migrate an existing standalone-chart release. First preserve the separately managed controller's `txtOwnerId`, `txtPrefix`, `txt-wildcard-replacement`, domain filters, and policy. If it has no prefix, write `txtPrefix: ""`; leaving the line out would apply this chart's default. If the old chart created credentials from inline `porkbun.apiKey` values, create an independently managed Secret under a different name before uninstalling or upgrading it—preferably with a rotated Porkbun key—and point the new values at that name. Reusing the legacy Secret name does not protect it: either operation removes that chart-owned Secret from the release. If the old chart used `porkbun.existingSecret`, verify that Secret still exists and is not owned by the legacy Helm release.
 
 Choose one controller path:
 
 - If ExternalDNS is already managed directly with the official chart, keep that release. Add this project's version-pinned [`docs/external-dns-values.yaml`](docs/external-dns-values.yaml) sidecar settings to it, roll out the same-Pod configuration, and then remove the old standalone webhook release.
-- To adopt this wrapper, stop and remove the separately managed ExternalDNS controller and the old standalone webhook release, then install `0.8.0` with the preserved ownership settings and independent credential Secret. Never overlap two writable controllers for the same names.
+- To adopt this wrapper, stop and remove the separately managed ExternalDNS controller and the old standalone webhook release, then install `0.9.0` with the preserved ownership settings and independent credential Secret. Never overlap two writable controllers for the same names.
 
 As a final guard, the first in-place Helm upgrade from `0.3.0` or earlier is rejected unless `migration.acknowledgeControllerReplacement=true` is explicitly set. That acknowledgement only confirms that you completed the controller handoff; it does not perform the migration. A fresh `0.4.0` or later install, or an acknowledged migration, creates a release-owned topology marker, so later routine upgrades of that release do not need the acknowledgement again.
 
@@ -107,10 +175,12 @@ Environment variables consumed by the binary:
 | `PORKBUN_API_KEY` | yes | - | Porkbun API key (`pk1_...`) |
 | `PORKBUN_SECRET_API_KEY` | yes | - | Porkbun secret API key (`sk1_...`) |
 | `PORKBUN_DOMAIN` | yes | - | Apex zone, e.g. `example.com` |
-| `DOMAIN_FILTER` | no | `[PORKBUN_DOMAIN]` | Comma-separated list of subdomain filters |
+| `DOMAIN_FILTER` | no | `[PORKBUN_DOMAIN]` | Comma-separated list of names inside the zone. Each covers itself and everything below it; a leading dot leaves out the name itself |
 | `WEBHOOK_LISTEN` | no | `127.0.0.1:8888` | Provider server bind; keep the loopback default for the sidecar |
 | `OPS_LISTEN` | no | `:8080` | Health/readiness/metrics bind |
-| `DRY_RUN` | no | `false` | Log changes but don't apply |
+| `DRY_RUN` | no | `false` | Log changes but don't apply. ExternalDNS's own `--dry-run` flag does **not** do this |
+| `MAX_DELETES` | no | `0` | Most names one reconciliation may delete; above that, none are deleted. `0` means no limit |
+| `APPLY_TIMEOUT` | no | `4m30s` | Longest time to spend on one batch of changes. Must be shorter than ExternalDNS's webhook deadline |
 | `CACHE_TTL` | no | `1m` | Memory cache for `Records()` calls |
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | no | `text` | `text` or `json` |
@@ -135,33 +205,67 @@ External-DNS reconciles cluster-state into desired DNS records. For Porkbun (not
 
 ### Supported record types
 
-The provider codec reads and writes every DNS type currently accepted by Porkbun: `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `TLSA`, `CAA`, `SSHFP`, `HTTPS`, and `SVCB`. Porkbun `ALIAS` records are presented to ExternalDNS as CNAME endpoints with `providerSpecific.alias=true`; an apex CNAME is automatically stored as `ALIAS`. The chart's `external-dns-%{record_type}.` TXT prefix keeps apex ownership records inside the managed zone, and `_wildcard` replaces an otherwise invalid `*` label in wildcard ownership records, as required by the [ExternalDNS TXT registry](https://kubernetes-sigs.github.io/external-dns/latest/docs/registry/txt/). Preserve established registry settings during upgrades; changing them requires a planned migration. MX and SRV priorities are translated between ExternalDNS's target syntax and Porkbun's separate `prio` field.
+The provider reads and writes `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `NS`, `SRV`, `TLSA`, `CAA`, `SSHFP`, `HTTPS`, and `SVCB`. With the TXT registry, `CAA`, `SSHFP`, `HTTPS` and `SVCB` records are effectively create-only: ExternalDNS `v0.24.0` does not recognise its own ownership records for those four types, so it never updates or deletes them. Porkbun `ALIAS` records are presented to ExternalDNS as CNAME endpoints with `providerSpecific.alias=true`; an apex CNAME is automatically stored as `ALIAS`. The chart's `external-dns-%{record_type}.` TXT prefix keeps apex ownership records inside the managed zone, and `_wildcard` replaces an otherwise invalid `*` label in wildcard ownership records, as required by the [ExternalDNS TXT registry](https://kubernetes-sigs.github.io/external-dns/latest/docs/registry/txt/). Preserve established registry settings during upgrades; changing them requires a planned migration. An established prefix without that template or without the final dot, such as `external-dns-` from chart `0.3.0`, has two limits: this release cannot manage a name equal to `PORKBUN_DOMAIN` or to a `DOMAIN_FILTER` entry, and ExternalDNS publishes a hostname whose first label is longer than about 48 characters without an ownership record, so it never updates or deletes it. MX and SRV priorities are translated between ExternalDNS's target syntax and Porkbun's separate `prio` field.
 
-`DNAME`, added to ExternalDNS's supported record types in v0.22.0, is deliberately unmanaged because Porkbun has no `DNAME` record type. ExternalDNS only sends the types listed in `--managed-record-types` (default `A`, `AAAA`, `CNAME`), so it is never sent unless you opt in; if you do, the provider rejects it with an explicit validation error rather than silently dropping the record.
+`DNAME` is not supported because Porkbun has no such record type. A name for which the cluster asks for nothing else is [held](#names-that-are-held), so a record that it has already stays.
+
+A record of a supported type that someone added in Porkbun and that the provider cannot parse is ignored with a warning. Its name and type are never changed; everything else in the zone is managed as usual.
 
 ### Upgrading
 
-The quickstart exports the chart's values to a file you keep. That file pins
-both `external-dns.image.tag` and `external-dns.provider.webhook.image.tag`,
-so re-using it unchanged across a chart upgrade keeps the **old controller and
-webhook images**, including for a security release. An old controller pin is
-still an exact digest, so the chart cannot tell it apart from a deliberate one.
-Re-export the values on upgrade, or bump both tags by hand, and diff your copy
-against the new defaults:
+With a values file that holds only your own settings, as in the quickstart, an
+upgrade is `helm repo update` and the same `helm upgrade` command with the new
+version.
 
-```sh
-helm show values edns-porkbun/external-dns-porkbun-webhook --version 0.8.0 \
-  | diff -u external-dns-porkbun-values.yaml - || true
-```
+Earlier versions of this README exported all of the chart's values to a file.
+Such a file pins `external-dns.image` and
+`external-dns.provider.webhook.image`, so re-using it keeps the **old controller
+and webhook images**, including for a security release. Delete both blocks from
+it, and the chart supplies the right ones. After an upgrade, the notes Helm
+prints list the images that are running and warn when they are not the ones the
+chart was released with.
 
 The chart pins the bundled ExternalDNS controller image to an exact digest and
 refuses to render if that pin is removed or replaced with a floating tag,
 because a floating tag lets the controller runtime change without a chart
-release.
+release. The repository may point to a mirror, as long as the mirror keeps the
+multi-platform index and with it the digest.
+
+Preview an upgrade with `helm upgrade --dry-run=server`. A client-side preview,
+which includes `helm diff` on Helm 3, cannot see that a release was already
+migrated from chart `0.3.0` and stops at that check.
+
+### Upgrading to chart 0.9.0
+
+Chart `0.9.0` keeps the bundled controller and the official chart dependency of `0.8.0`. No values change is needed for a working installation, but the chart now refuses some values it used to accept, because they lose records or cannot work:
+
+| Refused | Do this instead |
+|---|---|
+| `extraArgs.dry-run`, or `EXTERNAL_DNS_DRY_RUN`, without the webhook's `DRY_RUN`. A value from a reference or a template counts as on | Set `DRY_RUN` to `"true"` in `provider.webhook.env`; the controller's flag [does not stop writes](#rehearsing-a-change) |
+| `extraArgs.txt-cache-interval`, or `EXTERNAL_DNS_TXT_CACHE_INTERVAL`, other than `0` | Remove it; it can cost a record its ownership record. The webhook has its own cache (`CACHE_TTL`) |
+| `registry: noop` with `policy: sync` | Use `registry: txt`, or `policy: upsert-only`. The combination deletes every record in scope that Kubernetes does not declare. After a move to `txt`, ExternalDNS leaves the existing records alone, because they have no ownership record. If a zone really belongs to one cluster alone, use the official chart with [`docs/external-dns-values.yaml`](docs/external-dns-values.yaml) instead |
+| `DOMAIN_FILTER` without a usable name (such as `,`), or with a name outside `PORKBUN_DOMAIN` | List names inside the zone. The webhook refuses both at startup too; `,` used to widen the scope to the whole zone |
+| `domainFilters` and `extraArgs.domain-filter` that share no name with `DOMAIN_FILTER` | Make them agree; nothing was being managed |
+| An `env` list without the credentials, `PORKBUN_DOMAIN` or `DOMAIN_FILTER` | Repeat every entry; Helm replaces lists |
+| `extraVolumes` or `extraVolumeMounts` without the Kubernetes API token | Keep the `kube-api-access-external-dns` entries beside your own |
+| `extraArgs` as a list | Write it as a map |
+| `txtOwnerId`, `txtPrefix`, `txtSuffix`, `annotationPrefix` or a `domainFilters` entry that YAML changes on the way to the controller, such as `team #1`, which arrives as `team` | Set the value that the message names; it is what the controller has been using |
+| `txtPrefix` or `txtSuffix` with whitespace around it | Remove it. ExternalDNS did not recognise its ownership records with a leading space, and picks them up again once it is gone |
+| `txtOwnerId` containing a comma, or a `txt-wildcard-replacement` that has uppercase letters or is not a string | ExternalDNS cannot read its own ownership records back with either. Inspect the existing `TXT` records before you change them |
+| Settings beside `external-dns` instead of under it, including a leftover `porkbun` block from chart `0.3.0` | Move them under `external-dns` or delete them; they were ignored. Keys that start with `x-` stay free for YAML anchors |
+
+In return, it accepts a mirror as `external-dns.image.repository`, `valueFrom` for `PORKBUN_DOMAIN` and `DOMAIN_FILTER`, and an `env` list without the two listener entries.
+
+What changes at runtime:
+
+- One invalid endpoint, or one record Porkbun refuses, no longer stops the others. Look for [held names](#names-that-are-held) after upgrading: a problem that used to crash ExternalDNS is now a soft error. If you alerted on controller restarts, alert on `edns_porkbun_held_names` as well.
+- A changed target or record type is rewritten in place. Porkbun keeps the record's ID and notes.
+- An endpoint's `webhook-*` and `record-type` annotations, and `alias` on an address record, are ignored instead of rejected.
+- The webhook ends a batch after `APPLY_TIMEOUT` (`4m30s`). If you gave ExternalDNS a webhook deadline shorter than five minutes, set `APPLY_TIMEOUT` lower as well.
 
 ### Upgrading to chart 0.8.0
 
-Chart `0.8.0` moves the dependency to the official ExternalDNS chart `1.24.0`, the first official chart whose appVersion is `0.24.0`. The bundled controller is unchanged: it is the same `v0.24.0` image, pinned by the same digest. With this chart's defaults the rendered manifests differ from `0.7.2` only in the webhook image tag and in the `helm.sh/chart` and `app.kubernetes.io/version` labels, which now read `external-dns-1.24.0` and `0.24.0`. If you keep a values file exported from `0.7.2`, set `external-dns.provider.webhook.image.tag` to `"0.8.0"` in it; otherwise the upgrade keeps running the `0.7.2` webhook image. The controller tag and digest are unchanged from `0.7.x`. If your saved values also set `external-dns.image.tag`, as exports from `0.6.x` do, compare that pin with the new default, as shown in [Upgrading](#upgrading). Pass your values file explicitly rather than using `--reuse-values`, for the reason given in [Upgrading to ExternalDNS v0.22.0](#upgrading-to-externaldns-v0220).
+Chart `0.8.0` moves the dependency to the official ExternalDNS chart `1.24.0`, the first official chart whose appVersion is `0.24.0`. The bundled controller is unchanged: it is the same `v0.24.0` image, pinned by the same digest. With this chart's defaults the rendered manifests differ from `0.7.2` only in the webhook image tag and in the `helm.sh/chart` and `app.kubernetes.io/version` labels, which now read `external-dns-1.24.0` and `0.24.0`. If you keep a values file exported from an earlier chart, delete its two image blocks as described in [Upgrading](#upgrading); otherwise the upgrade keeps running the old images. Pass your values file explicitly rather than using `--reuse-values`, for the reason given in [Upgrading to ExternalDNS v0.22.0](#upgrading-to-externaldns-v0220).
 
 - Chart `1.24.0` adds three values, which you can set under `external-dns`:
   - `eventsEmit` sets `--events-emit` and, when the chart creates RBAC (`rbac.create`, the default), grants the `events.k8s.io` `create` permission it needs. Previously this took both `extraArgs` and `rbac.additionalPermissions`; when you move to `eventsEmit`, remove the old `extraArgs.events-emit` entry. Valid entries are `RecordReady`, `RecordDeleted` and `RecordError`.
@@ -197,27 +301,29 @@ ExternalDNS v0.22.0 changed the default annotation prefix to `external-dns.kuber
 
 This chart therefore pins `external-dns.annotationPrefix` to `external-dns.alpha.kubernetes.io/`, so upgrading is behaviour preserving, and rejects an unset, malformed, or unrecognised prefix at render time. Resources that take their hostname from an Ingress `spec.rules[].host` are unaffected either way, because that path does not involve annotations.
 
-To move to the new prefix, migrate your annotations first, then set it deliberately as a separate change, after the upgrade has settled:
+To move to the new prefix, change your values file, not a `--set` flag that the next upgrade would forget, and do it in this order. Any other order hides annotations from the controller for a while, and `policy: sync` deletes the records behind them:
 
-```sh
-helm upgrade external-dns edns-porkbun/external-dns-porkbun-webhook \
-  --version 0.8.0 \
-  --values external-dns-porkbun-values.yaml \
-  --set-string external-dns.annotationPrefix=external-dns.kubernetes.io/
-```
+1. Make the controller read both prefixes, and upgrade:
 
-Do not use `--reuse-values` for this upgrade. It replaces the new chart's defaults with the previous release's values, so the release would report chart `0.8.0` while still running the **old** ExternalDNS and webhook images -- defeating the point of a security release. Pass your values file explicitly, as above.
+   ```yaml
+   external-dns:
+     annotationPrefix: external-dns.kubernetes.io/
+     extraArgs:
+       enable-legacy-annotation-prefix: true
+   ```
 
-Upstream's [version update playbook](https://kubernetes-sigs.github.io/external-dns/latest/docs/version-update-playbook/) recommends a dry run first. Set `DRY_RUN` in your values file rather than with `--set`, because a bare `--set ...value=true` renders a YAML boolean and Kubernetes requires `EnvVar.value` to be a string:
+2. Change the annotations on your resources from `external-dns.alpha.kubernetes.io/` to `external-dns.kubernetes.io/`.
+3. Remove `enable-legacy-annotation-prefix` and upgrade again.
 
-```yaml
-external-dns:
-  provider:
-    webhook:
-      env:
-        - name: DRY_RUN
-          value: "true"
-```
+The flag needs ExternalDNS v0.23.0 or newer, which this chart has bundled since `0.6.0`.
+
+Do not use `--reuse-values` for any upgrade. It replaces the new chart's defaults with the previous release's values, so the release would report the new chart version while still running the **old** ExternalDNS and webhook images -- defeating the point of a security release. Pass your values file explicitly.
+
+#### Rehearsing a change
+
+Set `DRY_RUN` to `"true"` in the webhook's `env` list to see what a change of policy, filter or version would do. The webhook then logs every write it would make, with `dry_run: true`, and makes none.
+
+**ExternalDNS's own `--dry-run` flag does not protect the zone.** It only reaches providers that are built into ExternalDNS. With a webhook provider the controller logs that nothing will be changed and then sends every change, deletes included. The chart refuses to render with that flag unless `DRY_RUN` is on as well. Upstream's [version update playbook](https://kubernetes-sigs.github.io/external-dns/latest/docs/version-update-playbook/) recommends the flag for providers in general; use `DRY_RUN` here.
 
 #### Source prerequisites
 
@@ -247,18 +353,57 @@ The ops side (separate port) serves:
 
 | Metric | Type | Description |
 |---|---|---|
+| `edns_porkbun_ready` | gauge | 1 if creds + connectivity good |
+| `edns_porkbun_held_names` | gauge | Names the latest reconciliation left alone; see [Names that are held](#names-that-are-held) |
+| `edns_porkbun_apply_errors_total` | counter | Batches that failed, held a name, or were refused as too large or unreadable |
+| `edns_porkbun_api_requests_total{operation,outcome}` | counter | Requests sent to Porkbun, retries included. `outcome` is `success`, `rejected`, `rate_limited`, `failed` or `canceled` |
+| `edns_porkbun_endpoints` | gauge | Currently advertised endpoints |
+| `edns_porkbun_changes_total{kind=create|update|delete}` | counter | Endpoints ExternalDNS asked to change. Repeated requests for the same change count again |
 | `edns_porkbun_requests_total{route,method,code}` | counter | HTTP request count |
 | `edns_porkbun_request_duration_seconds{route,method,code}` | histogram | HTTP latency |
-| `edns_porkbun_endpoints` | gauge | Currently advertised endpoints |
-| `edns_porkbun_apply_errors_total` | counter | Apply failures |
-| `edns_porkbun_changes_total{kind=create|update|delete}` | counter | Change volume |
-| `edns_porkbun_ready` | gauge | 1 if creds + connectivity good |
 
 The bundled official ExternalDNS chart can add the webhook endpoint to its `ServiceMonitor`; set `external-dns.serviceMonitor.enabled=true` when Prometheus Operator is configured to discover that namespace.
 
+These two alerts cover most problems:
+
+```yaml
+- alert: PorkbunNamesHeld
+  expr: edns_porkbun_held_names > 0
+  for: 15m
+  annotations:
+    summary: "{{ $value }} DNS name(s) cannot be synced; the webhook container's log says why"
+- alert: PorkbunUnreachable
+  expr: edns_porkbun_ready == 0
+  for: 10m
+  annotations:
+    summary: The webhook cannot read the Porkbun zone
+```
+
+## Operations
+
+### Undoing a bad sync
+
+Porkbun keeps restore points of a zone and can put one back. To use one after an unwanted `policy: sync` run:
+
+1. Stop the controller so that it does not repeat the change: `kubectl -n external-dns scale deployment/external-dns --replicas=0`. Pause Argo CD or Flux first if it manages the release.
+2. Find a restore point and preview it as described in Porkbun's [recovery guide](https://porkbun.com/llms/guides/recover-a-broken-zone). The guide lists which record types cannot be restored; `ALIAS`, which this provider uses for the bare domain, is one of them.
+3. Fix the cause, rehearse with [`DRY_RUN`](#rehearsing-a-change), then scale the controller back up.
+
+### Before adding a record by hand
+
+ExternalDNS recognises its records by a `TXT` record beside each of them, such as `external-dns-a.app.example.com` for `app.example.com`. If one of those outlives its record, ExternalDNS does not notice it, and takes whatever you add under that name for its own; `policy: sync` then deletes it. That can happen if the Pod is killed in the middle of a change or restarts during a Porkbun outage, and very old ExternalDNS versions left ownership records without a record type in their name. So before you add a record by hand under a name that ExternalDNS once managed, delete its ownership record.
+
+### Clusters shared by several teams
+
+By default ExternalDNS watches every namespace. Anyone who may create an Ingress or Service can therefore claim any hostname inside `domainFilters`, including one that already belongs to another team: ExternalDNS merges or picks between the two. An invalid endpoint only affects its own name, but ExternalDNS offers no protection for a name itself. If the teams do not trust each other, consider:
+
+- `external-dns.namespaced: true` with `external-dns.sourceNamespace`, and one release per trusted namespace, each with its own `txtOwnerId` and a separate part of the zone.
+- A NetworkPolicy that lets only your monitoring reach ports `7979` and `8080` of the ExternalDNS Pod. The port that accepts changes is on loopback and needs none.
+- An admission policy that limits each namespace to its own hostnames. Cover Ingress hosts, Ingress TLS hosts and the `external-dns.alpha.kubernetes.io/hostname` annotation on both kinds.
+
 ## Development
 
-Requires Go 1.27.5 or newer. `sigs.k8s.io/external-dns` v0.24.0 needs 1.27.3, and this release moves to 1.27.5 for its security fixes. The `go.mod` go directive selects that release, which CI builds and tests with; the Dockerfile builder must name the same version (`scripts/verify-go-version.sh` checks both).
+Requires Go 1.27.5 or newer, as `go.mod` states. CI builds and tests with the release named by the Dockerfile's builder image, which is the one that ships; `scripts/verify-go-version.sh` checks that it is not older than `go.mod` asks for.
 
 ```sh
 make build            # build local binary
@@ -266,10 +411,29 @@ make test             # unit tests with race detector
 make test-coverage    # generate coverage.html
 make lint             # vet + gofmt + golangci-lint
 make helm-check       # render the wrapper + direct upstream configurations
+scripts/smoke-test.sh bin/external-dns-porkbun-webhook   # start it and check its endpoints
 make docker           # multi-arch buildx push
 ```
 
 Tests use an in-memory mock of the Porkbun API; they don't need real credentials.
+
+### Verifying what you run
+
+From `0.9.0`, the image of every released chart has a signed statement that this repository's release workflow built it. The workflow does not publish the chart until it has verified that statement. Check it with the GitHub CLI:
+
+```sh
+gh attestation verify --repo mattgmoser/external-dns-porkbun-webhook \
+  oci://ghcr.io/mattgmoser/external-dns-porkbun-webhook:0.9.0
+```
+
+The chart package is signed with the [key in this repository](charts/external-dns-porkbun-webhook/keys/66B9EDBB9FE0C877.asc), fingerprint `1CD0 80E5 799F 3F24 960E 7919 66B9 EDBB 9FE0 C877`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mattgmoser/external-dns-porkbun-webhook/main/charts/external-dns-porkbun-webhook/keys/66B9EDBB9FE0C877.asc \
+  | gpg --dearmor > porkbun-chart-key.gpg
+helm pull edns-porkbun/external-dns-porkbun-webhook --version 0.9.0 \
+  --verify --keyring porkbun-chart-key.gpg
+```
 
 ### Container vulnerability reports
 

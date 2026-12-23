@@ -33,6 +33,7 @@ type Metrics struct {
 
 	// counters
 	requestsTotal map[routeKey]uint64
+	porkbunTotal  map[porkbunKey]uint64
 	applyErrors   atomic.Uint64
 
 	// histograms (simple bucketed)
@@ -43,6 +44,7 @@ type Metrics struct {
 	createsTotal     atomic.Uint64
 	updatesTotal     atomic.Uint64
 	deletesTotal     atomic.Uint64
+	heldNames        atomic.Int64
 	ready            atomic.Int32
 }
 
@@ -51,10 +53,15 @@ type routeKey struct {
 	code          int
 }
 
+type porkbunKey struct {
+	operation, outcome string
+}
+
 // NewMetrics returns a fresh Metrics.
 func NewMetrics() *Metrics {
 	return &Metrics{
 		requestsTotal:   map[routeKey]uint64{},
+		porkbunTotal:    map[porkbunKey]uint64{},
 		requestDuration: map[routeKey]*histogram{},
 	}
 }
@@ -73,6 +80,13 @@ func (m *Metrics) ObserveRequest(route, method string, code int, dur time.Durati
 	h.Observe(dur.Seconds())
 }
 
+// ObservePorkbunRequest records one HTTP request sent to Porkbun.
+func (m *Metrics) ObservePorkbunRequest(operation, outcome string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.porkbunTotal[porkbunKey{operation, outcome}]++
+}
+
 // ObserveEndpoints records the count returned by Records().
 func (m *Metrics) ObserveEndpoints(n int) { m.endpointsCurrent.Store(int64(n)) }
 
@@ -82,6 +96,9 @@ func (m *Metrics) ObserveChanges(create, update, del int) {
 	m.updatesTotal.Add(uint64(update))
 	m.deletesTotal.Add(uint64(del))
 }
+
+// SetHeldNames records how many DNS names the latest reconciliation left alone.
+func (m *Metrics) SetHeldNames(n int) { m.heldNames.Store(int64(n)) }
 
 // SetReady toggles the ready gauge.
 func (m *Metrics) SetReady(ok bool) {
@@ -111,6 +128,12 @@ func (m *Metrics) Handler() http.Handler {
 			h.WriteTo(w, "edns_porkbun_request_duration_seconds", labels)
 		}
 
+		w.Write([]byte("# HELP edns_porkbun_api_requests_total Requests sent to the Porkbun API, retries included.\n"))
+		w.Write([]byte("# TYPE edns_porkbun_api_requests_total counter\n"))
+		for k, v := range mm.porkbun {
+			w.Write([]byte("edns_porkbun_api_requests_total{operation=\"" + escapeLabelValue(k.operation) + "\",outcome=\"" + escapeLabelValue(k.outcome) + "\"} " + strconv.FormatUint(v, 10) + "\n"))
+		}
+
 		w.Write([]byte("# HELP edns_porkbun_endpoints Endpoints currently advertised.\n"))
 		w.Write([]byte("# TYPE edns_porkbun_endpoints gauge\n"))
 		w.Write([]byte("edns_porkbun_endpoints " + strconv.FormatInt(mm.endpoints, 10) + "\n"))
@@ -125,6 +148,10 @@ func (m *Metrics) Handler() http.Handler {
 		w.Write([]byte("edns_porkbun_changes_total{kind=\"update\"} " + strconv.FormatUint(mm.updates, 10) + "\n"))
 		w.Write([]byte("edns_porkbun_changes_total{kind=\"delete\"} " + strconv.FormatUint(mm.deletes, 10) + "\n"))
 
+		w.Write([]byte("# HELP edns_porkbun_held_names DNS names the latest reconciliation left alone because their endpoints are invalid or Porkbun rejected them.\n"))
+		w.Write([]byte("# TYPE edns_porkbun_held_names gauge\n"))
+		w.Write([]byte("edns_porkbun_held_names " + strconv.FormatInt(mm.heldNames, 10) + "\n"))
+
 		w.Write([]byte("# HELP edns_porkbun_ready 1 if provider readiness probe passing.\n"))
 		w.Write([]byte("# TYPE edns_porkbun_ready gauge\n"))
 		w.Write([]byte("edns_porkbun_ready " + strconv.FormatInt(int64(mm.ready), 10) + "\n"))
@@ -133,12 +160,14 @@ func (m *Metrics) Handler() http.Handler {
 
 type metricsSnapshot struct {
 	requests    map[routeKey]uint64
+	porkbun     map[porkbunKey]uint64
 	duration    map[routeKey]*histogram
 	endpoints   int64
 	applyErrors uint64
 	creates     uint64
 	updates     uint64
 	deletes     uint64
+	heldNames   int64
 	ready       int32
 }
 
@@ -148,6 +177,10 @@ func (m *Metrics) snapshot() metricsSnapshot {
 	for k, v := range m.requestsTotal {
 		reqs[k] = v
 	}
+	porkbunCalls := make(map[porkbunKey]uint64, len(m.porkbunTotal))
+	for k, v := range m.porkbunTotal {
+		porkbunCalls[k] = v
+	}
 	dur := make(map[routeKey]*histogram, len(m.requestDuration))
 	for k, v := range m.requestDuration {
 		dur[k] = v
@@ -155,19 +188,22 @@ func (m *Metrics) snapshot() metricsSnapshot {
 	m.mu.Unlock()
 	return metricsSnapshot{
 		requests:    reqs,
+		porkbun:     porkbunCalls,
 		duration:    dur,
 		endpoints:   m.endpointsCurrent.Load(),
 		applyErrors: m.applyErrors.Load(),
 		creates:     m.createsTotal.Load(),
 		updates:     m.updatesTotal.Load(),
 		deletes:     m.deletesTotal.Load(),
+		heldNames:   m.heldNames.Load(),
 		ready:       m.ready.Load(),
 	}
 }
 
 // ----- histogram -----
 
-var defaultBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+// The long buckets show a write batch approaching the deadline that ends it.
+var defaultBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 240, 300}
 
 type histogram struct {
 	mu      sync.Mutex

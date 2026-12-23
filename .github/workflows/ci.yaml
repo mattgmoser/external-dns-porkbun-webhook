@@ -12,14 +12,17 @@ jobs:
   lint-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Dockerfile and go.mod use the same Go release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Test with the Go release the Dockerfile ships, so that a Dependabot bump
+      # of the builder image is tested as it stands.
+      - name: Find the Go release the image is built with
+        id: go
         run: |
           scripts/verify-go-version_test.sh
           scripts/verify-go-version.sh
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ steps.go.outputs.version }}
           cache: true
       - name: go.mod and go.sum are tidy
         run: go mod tidy -diff
@@ -34,12 +37,16 @@ jobs:
             exit 1
           fi
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
           args: --timeout=5m
       - name: test
         run: go test -race -coverprofile=coverage.out ./...
+      - name: Start the webhook and check what the chart relies on
+        run: |
+          make build
+          scripts/smoke-test.sh bin/external-dns-porkbun-webhook
       - name: vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       # govulncheck reports reachable call paths. This complementary binary
@@ -55,13 +62,13 @@ jobs:
       - name: coverage
         run: go tool cover -func=coverage.out | tail -5
       - name: Install Helm
-        uses: azure/setup-helm@v5.1.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.22.2
       - name: Verify supported Helm configurations and packaged chart
         run: make helm-check
       - name: Check documentation links
-        uses: lycheeverse/lychee-action@v2.9.0
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           # The release-pinned link becomes live when this candidate is tagged.
           # The dynamic Shields renderer is not the link destination and can
@@ -70,8 +77,19 @@ jobs:
           # dependency, is checked on the pull request/main commit.
           args: >-
             --no-progress
-            --exclude '^https://github\.com/mattgmoser/external-dns-porkbun-webhook/blob/v0\.8\.0/'
+            --exclude '^https://github\.com/mattgmoser/external-dns-porkbun-webhook/blob/v0\.9\.0/'
             --exclude '^https://img\.shields\.io/endpoint\?url=https://artifacthub\.io/badge/repository/external-dns-porkbun-webhook$'
             './**/*.md'
             './.github/helm-repository/*.html'
           fail: true
+
+  # Nothing else builds the Dockerfile before a merge, so a base image or builder
+  # update would otherwise first be tried on main.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the runtime image
+        run: docker build --tag webhook:ci .
+      - name: Start the image and check what the chart relies on
+        run: scripts/smoke-test.sh --image webhook:ci

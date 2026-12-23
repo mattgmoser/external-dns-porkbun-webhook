@@ -25,14 +25,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - name: Dockerfile and go.mod use the same Go release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Test with the Go release the Dockerfile ships, so that a Dependabot bump
+      # of the builder image is tested as it stands.
+      - name: Find the Go release the image is built with
+        id: go
         run: |
           scripts/verify-go-version_test.sh
           scripts/verify-go-version.sh
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ steps.go.outputs.version }}
           cache: true
       - name: Verify modules
         run: go mod tidy -diff
@@ -48,12 +51,16 @@ jobs:
             exit 1
           fi
       - name: Lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
           args: --timeout=5m
       - name: Test
         run: go test -race ./...
+      - name: Start the webhook and check what the chart relies on
+        run: |
+          make build
+          scripts/smoke-test.sh bin/external-dns-porkbun-webhook
       - name: Vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       # Keep package-presence findings from consuming an immutable image
@@ -67,7 +74,7 @@ jobs:
       - name: Scan compiled webhook binary
         run: scripts/verify-binary-vulnerabilities.sh "$RUNNER_TEMP/trivy-binary.json"
       - name: Install Helm
-        uses: azure/setup-helm@v5.1.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.22.2
       - name: Verify supported Helm configurations and packaged chart
@@ -139,6 +146,8 @@ jobs:
     needs: verify
     outputs:
       image_ref: ${{ steps.verify_image.outputs.image_ref }}
+      # Empty when a rerun found the immutable tag already published.
+      built_digest: ${{ steps.build.outputs.digest }}
     concurrency:
       # Serialize immutable-tag reconciliation for tagged builds. Mutable
       # channels are promoted only after the chart and index are verified.
@@ -148,18 +157,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -186,7 +195,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: latest=false
@@ -223,8 +232,9 @@ jobs:
           fi
 
       - name: Build and push
+        id: build
         if: steps.exact.outputs.exists != 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
@@ -235,8 +245,11 @@ jobs:
           sbom: true
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # A release is built from source alone, not from layers that an earlier
+          # workflow run left in the cache.
+          no-cache: ${{ github.ref_type == 'tag' }}
+          cache-from: ${{ github.ref_type == 'branch' && 'type=gha' || '' }}
+          cache-to: ${{ github.ref_type == 'branch' && 'type=gha,mode=max' || '' }}
 
       - name: Verify published release image
         id: verify_image
@@ -253,17 +266,74 @@ jobs:
           fi
           echo "image_ref=${image}@${digest}" >> "$GITHUB_OUTPUT"
 
+  # Sign a statement that this workflow built this digest, so that anyone can
+  # check an image with `gh attestation verify`. Only a digest built in this run
+  # is attested. The job then runs that check itself, because a rerun can find an
+  # image that an earlier attempt pushed, and release-chart waits for the result.
+  # Main-branch candidates are included, which exercises this job before a
+  # release depends on it.
+  attest-image:
+    runs-on: ubuntu-latest
+    needs: build-image
+    # Also when build-image failed after its push: a rerun finds the immutable
+    # tag, does not build again and could never attest the image.
+    if: ${{ !cancelled() && (needs.build-image.result == 'success' || needs.build-image.outputs.built_digest != '') }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Attest the build provenance of the image
+        if: needs.build-image.outputs.built_digest != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ needs.build-image.outputs.built_digest }}
+
+      # Runs after a failed attestation too: its message says how to retry without
+      # losing the digest.
+      - name: Verify the attestation
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.build-image.outputs.image_ref || format('ghcr.io/{0}@{1}', github.repository, needs.build-image.outputs.built_digest) }}
+          BUILT_DIGEST: ${{ needs.build-image.outputs.built_digest }}
+        shell: bash
+        run: |
+          # A new attestation can take a few seconds to become visible.
+          for _ in $(seq 1 6); do
+            if gh attestation verify "oci://${IMAGE_REF}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yaml" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA"; then
+              echo "This workflow attested ${IMAGE_REF} for ${GITHUB_REF_NAME}"
+              exit 0
+            fi
+            sleep 10
+          done
+          if [[ -n "$BUILT_DIGEST" ]]; then
+            recovery='Use "Re-run failed jobs", which attests it again. For a release, do not use "Re-run all jobs": it finds the image published and can no longer attest it.'
+          else
+            recovery='This attempt did not build it and must not attest it. After an outage, use "Re-run failed jobs" here. If it was never attested, use "Re-run failed jobs" on the run that built it, which works unless all its jobs were rerun since. Otherwise release the next patch version.'
+          fi
+          echo "::error title=Image attestation::Could not verify an attestation of ${IMAGE_REF}, and no chart is released without one. ${recovery}"
+          exit 1
+
+  # Runs for main-branch candidates too. A finding in the base image then shows up
+  # before a release tag uses up a version number that can never be reused.
   scan-image:
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: build-image
     permissions:
       contents: read
       packages: read
+    env:
+      IMAGE_REF: ${{ needs.build-image.outputs.image_ref || format('ghcr.io/{0}@{1}', github.repository, needs.build-image.outputs.built_digest) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to GHCR for security scanning
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -275,15 +345,17 @@ jobs:
         with:
           version: v0.77.0
           cache: true
-      - name: Scan immutable release image
-        env:
-          IMAGE_REF: ${{ needs.build-image.outputs.image_ref }}
+      - name: Start the published image and check what the chart relies on
+        run: scripts/smoke-test.sh --image "$IMAGE_REF"
+      - name: Scan the published image
         run: scripts/verify-release-image-vulnerabilities.sh "$IMAGE_REF" trivy-reports
       - name: Preserve vulnerability reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: trivy-${{ github.ref_name }}
+          # Not the branch name, which may contain a slash. The attempt keeps the
+          # reports of a rerun apart.
+          name: trivy-${{ github.run_id }}-${{ github.run_attempt }}
           path: trivy-reports/*.json
           if-no-files-found: error
           retention-days: 90
@@ -291,7 +363,7 @@ jobs:
   release-chart:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: scan-image
+    needs: [scan-image, attest-image]
     outputs:
       package_digest: ${{ steps.verify_upload.outputs.package_digest }}
       package_url: ${{ steps.verify_upload.outputs.package_url }}
@@ -303,7 +375,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -336,7 +408,7 @@ jobs:
           fi
 
       - name: Install Helm
-        uses: azure/setup-helm@v5.1.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.22.2
 
@@ -409,8 +481,9 @@ jobs:
       - name: Package chart with signature
         run: |
           mkdir -p .cr-release-packages
-          helm repo add external-dns https://kubernetes-sigs.github.io/external-dns/ --force-update
-          helm dependency build charts/external-dns-porkbun-webhook
+          # Also checks the downloaded archive against its pinned SHA-256: this
+          # job signs those bytes as part of the package.
+          make helm-dependency
           helm package \
             --sign \
             --key '46821505+mattgmoser@users.noreply.github.com' \
@@ -922,15 +995,15 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -939,6 +1012,7 @@ jobs:
       - name: Promote fully verified highest stable release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SCANNED_IMAGE_REF: ${{ needs.build-image.outputs.image_ref }}
           PACKAGE_DIGEST: ${{ needs.release-chart.outputs.package_digest }}
           PACKAGE_URL: ${{ needs.release-chart.outputs.package_url }}
           PROVENANCE_DIGEST: ${{ needs.release-chart.outputs.provenance_digest }}
@@ -1070,6 +1144,10 @@ jobs:
           image="${REGISTRY}/${IMAGE_NAME}"
           source="https://github.com/${GITHUB_REPOSITORY}"
           exact_digest="$(scripts/verify-image.sh "${image}:${version}" "$GITHUB_SHA" "$version" "$source")"
+          if [[ "${image}@${exact_digest}" != "$SCANNED_IMAGE_REF" ]]; then
+            echo "${image}:${version} now resolves to ${exact_digest}, not to the scanned ${SCANNED_IMAGE_REF}" >&2
+            exit 1
+          fi
           major=${version%%.*}
           major_minor=$(cut -d. -f1-2 <<< "$version")
           docker buildx imagetools create \

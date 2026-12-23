@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,29 +33,37 @@ import (
 	"github.com/mattgmoser/external-dns-porkbun-webhook/porkbun"
 )
 
+const (
+	// finishTime is how much longer than its request a DNS name may take once
+	// work on it has started. A name needs a few requests, and a Pod that stops
+	// between two of them would leave it half changed.
+	finishTime = 10 * time.Second
+
+	// readinessMaxAge is how old a cached read may be for Ready to count it,
+	// however long the cache lasts otherwise.
+	readinessMaxAge = time.Minute
+)
+
 // Provider implements the external-dns webhook provider for Porkbun.
 type Provider struct {
-	client                   *porkbun.Client
-	domain                   string                 // Porkbun zone, e.g. "example.com"
-	domainFilter             *endpoint.DomainFilter // optional further-restricted scope
-	include                  []string               // validated explicit include filters
-	cache                    *recordCache
-	dryRun                   bool
-	operationMu              sync.Mutex // keeps Records from observing an in-flight multi-call mutation
-	cleanupMu                sync.Mutex
-	pendingOwnershipCleanups map[string]pendingOwnershipCleanup
-	pendingOwnershipRepairs  map[string]pendingOwnershipRepair
-}
+	client       *porkbun.Client
+	domain       string                 // Porkbun zone, e.g. "example.com"
+	domainFilter *endpoint.DomainFilter // optional further-restricted scope
+	include      []string               // validated explicit include filters
+	dryRun       bool
+	maxDeletes   int
+	settleTime   time.Duration
+	logged       onceSet
 
-type pendingOwnershipCleanup struct {
-	ownership *endpoint.Endpoint
-	protected *endpoint.Endpoint
-}
+	// operation is held during a call, so that Records cannot see a change of
+	// several requests half done. It guards the fields below.
+	operation opLock
+	cache     *recordCache
+	view      zoneView              // the zone as Records last returned it; nil once a batch has used it
+	leftovers map[string][]leftover // unfinished ownership work, by the name of its batch
 
-type pendingOwnershipRepair struct {
-	old       *endpoint.Endpoint
-	new       *endpoint.Endpoint
-	protected *endpoint.Endpoint
+	rejectedMu sync.Mutex
+	rejected   map[string]error // names the latest AdjustEndpoints could not represent
 }
 
 // Config configures a Provider.
@@ -65,6 +74,11 @@ type Config struct {
 	DomainFilter *endpoint.DomainFilter // optional; defaults to {Domain}
 	DryRun       bool
 	CacheTTL     time.Duration // 0 = no caching
+	MaxDeletes   int           // most names one batch may remove; 0 = no limit
+
+	// OnRequest, if set, is told the operation and outcome of every request to
+	// Porkbun. The outcomes are the porkbun.Outcome constants.
+	OnRequest func(operation, outcome string)
 }
 
 // ValidationError reports a caller-supplied change set that the provider
@@ -111,17 +125,44 @@ func New(cfg Config) (*Provider, error) {
 		return nil, err
 	}
 	cfg.DomainFilter = domainFilter
-	c := porkbun.New(cfg.APIKey, cfg.SecretAPIKey)
-	return &Provider{
-		client:                   c,
-		domain:                   cfg.Domain,
-		domainFilter:             cfg.DomainFilter,
-		include:                  include,
-		dryRun:                   cfg.DryRun,
-		cache:                    newRecordCache(cfg.CacheTTL),
-		pendingOwnershipCleanups: make(map[string]pendingOwnershipCleanup),
-		pendingOwnershipRepairs:  make(map[string]pendingOwnershipRepair),
-	}, nil
+	p := &Provider{
+		domain:       cfg.Domain,
+		domainFilter: cfg.DomainFilter,
+		include:      include,
+		dryRun:       cfg.DryRun,
+		maxDeletes:   cfg.MaxDeletes,
+		settleTime:   defaultSettleTime,
+		operation:    make(opLock, 1),
+		cache:        newRecordCache(cfg.CacheTTL),
+		leftovers:    make(map[string][]leftover),
+	}
+	p.client = porkbun.New(cfg.APIKey, cfg.SecretAPIKey,
+		porkbun.WithWarningHandler(p.logPorkbunWarnings),
+		porkbun.WithRequestObserver(func(operation, outcome string, err error) {
+			if cfg.OnRequest != nil {
+				cfg.OnRequest(operation, outcome)
+			}
+			// A retry can hide these, and throttling would then only show up as
+			// slowness. Refusals are reported with the name they concern.
+			if outcome == porkbun.OutcomeRateLimited || outcome == porkbun.OutcomeFailed {
+				log.WithFields(log.Fields{"operation": operation, "outcome": outcome}).
+					WithError(err).Warn("a request to Porkbun did not succeed")
+			}
+		}))
+	return p, nil
+}
+
+// logPorkbunWarnings passes on what Porkbun says about a request it accepted,
+// once per message, because the same one comes with every write. The usual one
+// explains why records that were stored do not resolve: the domain is delegated
+// to other nameservers.
+func (p *Provider) logPorkbunWarnings(warnings []string) {
+	for _, warning := range warnings {
+		if p.logged.first("warning " + warning) {
+			log.WithFields(log.Fields{"zone": p.domain, "warning": warning}).
+				Warn("Porkbun accepted the request but attached a warning")
+		}
+	}
 }
 
 // Ping verifies credentials work. Call once at startup.
@@ -130,25 +171,65 @@ func (p *Provider) Ping(ctx context.Context) error { return p.client.Ping(ctx) }
 // GetDomainFilter returns the domain filter so external-dns can pre-filter.
 func (p *Provider) GetDomainFilter() *endpoint.DomainFilter { return p.domainFilter }
 
+// Manages reports whether a DNS name, in any spelling a source may use, is in
+// the scope of this provider. It accepts every name that the filter returned by
+// GetDomainFilter matches, so ExternalDNS ignores whatever it does not accept.
+func (p *Provider) Manages(name string) bool {
+	return slices.ContainsFunc(spellings(name), p.nameInScope)
+}
+
+// ErrBusy means Ready could not check the zone because a batch is being
+// written. It says nothing about whether Porkbun is reachable.
+var ErrBusy = errors.New("a batch is being written")
+
+// Ready checks that Porkbun accepts the credentials and that the zone can be
+// read. It returns ErrBusy instead of waiting for a write in progress: a large
+// batch goes on for minutes, and waiting would use up the caller's deadline and
+// report a working provider as unreachable.
+//
+// It only reads. It runs at any time, also between the read that ExternalDNS
+// plans from and the write that follows, when nothing else may change the zone.
+func (p *Provider) Ready(ctx context.Context) error {
+	if !p.operation.tryLock() {
+		return ErrBusy
+	}
+	defer p.operation.unlock()
+	_, err := p.cachedRetrieve(ctx, readinessMaxAge)
+	return err
+}
+
 // Records returns the current state of the world (the records we manage).
 func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
-	p.operationMu.Lock()
-	defer p.operationMu.Unlock()
-
-	if err := p.drainPendingOwnershipCleanups(ctx); err != nil {
-		return nil, fmt.Errorf("reconcile pending ownership cleanup: %w", err)
+	if err := p.operation.lock(ctx); err != nil {
+		return nil, fmt.Errorf("wait for the running operation: %w", err)
 	}
-	records, err := p.cachedRetrieve(ctx)
+	defer p.operation.unlock()
+
+	if len(p.leftovers) > 0 {
+		idx, err := p.freshIndex(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.resolveLeftovers(ctx, &idx, sortedMapKeys(p.leftovers)...); err != nil {
+			// The names concerned stay held, so no other name has to wait.
+			log.WithError(err).Warn("an earlier change could not be settled yet")
+		}
+	}
+	records, err := p.cachedRetrieve(ctx, p.cache.ttl)
 	if err != nil {
 		return nil, err
 	}
+	p.view = viewOf(records)
+	return p.endpoints(records), nil
+}
 
+// endpoints turns the records of the zone into the form ExternalDNS plans with.
+func (p *Provider) endpoints(records []porkbun.Record) []*endpoint.Endpoint {
 	// Collapse same name+type into one endpoint with multiple targets. Target
 	// multiplicity is deliberately retained: if Porkbun contains duplicate
 	// records, ExternalDNS can plan an update and updateEndpoint can remove the
 	// extras rather than permanently hiding the drift.
-	type key struct{ name, recType string }
-	grouped := map[key]*endpoint.Endpoint{}
+	grouped := map[recordSet]*endpoint.Endpoint{}
 	for _, r := range records {
 		actualType := strings.ToUpper(strings.TrimSpace(r.Type))
 		if !managedType(actualType) {
@@ -158,14 +239,14 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 		if !p.nameInScope(name) {
 			continue
 		}
-		if err := validateDNSName(name, true); err != nil {
-			return nil, fmt.Errorf("invalid Porkbun record name %q: %w", r.Name, err)
-		}
-		viewType, target, err := recordToEndpointTarget(r)
+		k, target, err := readRecord(r)
 		if err != nil {
-			return nil, fmt.Errorf("decode Porkbun record %s/%s id=%s: %w", name, actualType, r.ID, err)
+			// One record this provider cannot read must not hide the rest of the
+			// zone. ApplyChanges finds it again and refuses to touch its name and
+			// type, so leaving it out here cannot make a plan overwrite it.
+			p.warnUnreadable(r, err)
+			continue
 		}
-		k := key{name, viewType}
 		rawTTL, validTTL := parseRecordTTL(r)
 		if !validTTL {
 			rawTTL = 0
@@ -174,8 +255,8 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 		ep, ok := grouped[k]
 		if !ok {
 			ep = &endpoint.Endpoint{
-				DNSName:    name,
-				RecordType: viewType,
+				DNSName:    k.name,
+				RecordType: k.recType,
 				RecordTTL:  ttl,
 			}
 			grouped[k] = ep
@@ -201,7 +282,7 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 
 	out := make([]*endpoint.Endpoint, 0, len(grouped))
 	for _, ep := range grouped {
-		sort.Strings(ep.Targets)
+		sortTargets(ep)
 		sortProviderSpecific(ep)
 		out = append(out, ep)
 	}
@@ -211,144 +292,297 @@ func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 		}
 		return out[i].RecordType < out[j].RecordType
 	})
-	return out, nil
+	return out
 }
 
-// ApplyChanges applies the given changes to Porkbun.
+// ApplyChanges applies a batch to Porkbun one DNS name at a time.
 //
-// external-dns batches changes as Create + UpdateOld+UpdateNew + Delete. For
-// idempotence and safety we re-fetch before each apply to catch drift.
+// Names are independent. One whose changes are invalid, that has changed since
+// ExternalDNS read it, or that Porkbun rejects, is left alone and reported in a
+// HeldError once the rest of the batch has been applied, so a single bad
+// hostname cannot stop DNS sync for the others. A failure that is not about one
+// record, such as an expired deadline, an unreachable API or refused
+// credentials, stops the batch. A name that has been started is finished even
+// then, so whatever was applied stays applied, and ExternalDNS plans only the
+// remainder next time.
 func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
-	p.operationMu.Lock()
-	defer p.operationMu.Unlock()
+	if err := p.operation.lock(ctx); err != nil {
+		return fmt.Errorf("wait for the running operation: %w", err)
+	}
+	defer p.operation.unlock()
+	seen := p.view
+	p.view = nil
 
-	if err := p.validateChanges(changes); err != nil {
+	batches, err := p.splitByName(changes)
+	if err != nil {
 		return err
 	}
-	if err := p.drainPendingOwnershipCleanups(ctx); err != nil {
-		return fmt.Errorf("reconcile pending ownership cleanup before apply: %w", err)
+	p.holdRejected(batches)
+	p.holdUnsettled(batches)
+	held := &HeldError{}
+	result := func(err error) error {
+		for _, batch := range batches {
+			if batch.err != nil {
+				held.Names = append(held.Names, HeldName{Name: batch.name, Err: batch.err})
+			}
+		}
+		switch {
+		case len(held.Names) == 0:
+			return err
+		case err == nil:
+			return held
+		}
+		return errors.Join(err, held)
 	}
-	current, err := p.client.Retrieve(ctx, p.domain)
-	if err != nil {
-		return fmt.Errorf("retrieve before apply: %w", err)
+	if len(ready(batches)) == 0 {
+		return result(nil)
 	}
+
+	// Whatever happens next, the cached view is no longer worth trusting: a
+	// failed read may mean that access was revoked.
 	p.cache.invalidate()
 	defer p.cache.invalidate()
-
-	idx, err := indexRecords(p.scopedRecords(current))
+	current, err := p.client.Retrieve(ctx, p.domain)
 	if err != nil {
-		return fmt.Errorf("index current records: %w", err)
+		return result(fmt.Errorf("retrieve before apply: %w", err))
 	}
-
-	// ExternalDNS v0.22 sends registry deletes as [primaries..., ownership
-	// TXTs...]. Process each logical pair together so a deadline cannot delete
-	// many primaries before reaching their ownership records. If either half is
-	// ambiguous, the pending-cleanup queue makes the next Records call either
-	// expose the still-owned primary or finish removing the now-orphan TXT.
-	deletePairs, pairedDeletes, err := registryDeletePairs(changes.Delete)
-	if err != nil {
-		return validationErrorf("delete layout: %v", err)
-	}
-	if pairedDeletes {
-		for _, pair := range deletePairs {
-			if err := p.deleteEndpoint(ctx, pair.primary, &idx); err != nil {
-				return fmt.Errorf("delete %s/%s: %w", pair.primary.DNSName, pair.primary.RecordType,
-					p.reconcileOwnershipDeleteFailure(ctx, pair, err))
-			}
-			if err := p.deleteEndpoint(ctx, pair.ownership, &idx); err != nil {
-				return fmt.Errorf("delete %s/%s: %w", pair.ownership.DNSName, pair.ownership.RecordType,
-					p.reconcileOwnershipDeleteFailure(ctx, pair, err))
-			}
-		}
-	} else {
-		// Provider-only callers do not necessarily use the TXT registry.
-		for _, ep := range changes.Delete {
-			if err := p.deleteEndpoint(ctx, ep, &idx); err != nil {
-				return fmt.Errorf("delete %s/%s: %w", ep.DNSName, ep.RecordType, err)
-			}
+	now, idx := viewOf(current), indexRecords(p.scopedRecords(current))
+	for _, batch := range ready(batches) {
+		if err := p.checkZone(&batch.changes, seen, now, &idx); err != nil {
+			batch.hold(err)
 		}
 	}
+	limitDeletes(batches, p.maxDeletes, &idx)
 
-	// ExternalDNS's TXT registry appends ownership updates in the same paired
-	// layout as deletes. Converge each ownership record before its primary so a
-	// failed primary mutation never becomes unowned.
-	updatePairs, pairedUpdates, err := registryUpdatePairs(changes.UpdateOld, changes.UpdateNew)
-	if err != nil {
-		return validationErrorf("update layout: %v", err)
+	for _, batch := range takeTurns(ready(batches)) {
+		if err := ctx.Err(); err != nil {
+			return result(err)
+		}
+		nameCtx, done := outlive(ctx, finishTime)
+		err := p.applyName(nameCtx, batch, &idx)
+		done()
+		if err == nil {
+			continue
+		}
+		if !rejectsOneName(err) {
+			return result(err)
+		}
+		batch.hold(err)
 	}
-	if pairedUpdates {
-		for _, pair := range updatePairs {
-			if err := p.updateOwnershipEndpoint(ctx, pair.ownershipOld, pair.ownershipNew, &idx); err != nil {
-				p.enqueueOwnershipRepair(pendingOwnershipRepair{
-					old: pair.ownershipOld, new: pair.ownershipNew, protected: pair.primaryNew,
-				})
-				if repairErr := p.drainPendingOwnershipCleanups(ctx); repairErr != nil {
-					err = errors.Join(err, fmt.Errorf("reconcile generated ownership TXT update: %w", repairErr))
+	return result(nil)
+}
+
+// outlive returns a context that ends some time after its parent does.
+func outlive(parent context.Context, extra time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	stop := context.AfterFunc(parent, func() { time.AfterFunc(extra, cancel) })
+	return ctx, func() { stop(); cancel() }
+}
+
+// checkZone compares the plan for one name with the zone as it is now, before
+// anything is written.
+func (p *Provider) checkZone(changes *plan.Changes, seen, now zoneView, idx *index) error {
+	if seen != nil {
+		if err := seen.unchanged(now, changes); err != nil {
+			return err
+		}
+	}
+	if err := idx.checkReadable(changes); err != nil {
+		return err
+	}
+	if err := idx.checkOwner(changes.Create); err != nil {
+		return err
+	}
+	return p.checkCNAMEConflict(changes, idx)
+}
+
+// applyName applies the changes for one DNS name. The layouts were validated by
+// splitByName, before the first request of the batch.
+func (p *Provider) applyName(ctx context.Context, batch *nameBatch, idx *index) error {
+	changes := &batch.changes
+	oldPrimaries, _ := splitOwnership(changes.Delete)
+	newPrimaries, _ := splitOwnership(changes.Create)
+	if len(oldPrimaries) > 0 && len(newPrimaries) > 0 {
+		if err := p.applyUpdates(ctx, batch, idx); err != nil {
+			return err
+		}
+		return p.changeType(ctx, batch, idx)
+	}
+	if err := p.applyDeletes(ctx, batch, idx); err != nil {
+		return err
+	}
+	if err := p.applyUpdates(ctx, batch, idx); err != nil {
+		return err
+	}
+	return p.applyCreates(ctx, batch, idx)
+}
+
+// changeType replaces a name's records with records of another type, such as
+// when an Ingress address changes from an IP address to a hostname. ExternalDNS
+// sends that as a delete plus a create. In that order the name would have no
+// record in between, and none at all if Porkbun refused the new one.
+//
+// Instead, the new ownership records are written first, then a record that is
+// going away is rewritten in place, and the old ownership records go last. A
+// CNAME cannot share its name, so before it can take the place of several
+// records, all but one of them have to go. An A record is kept if there is one,
+// because that is what most clients can use if Porkbun refuses the CNAME.
+func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index) error {
+	oldPrimaries, oldOwnership := splitOwnership(batch.changes.Delete)
+	newPrimaries, newOwnership := splitOwnership(batch.changes.Create)
+
+	var work []leftover
+	fail := func(what string, ep *endpoint.Endpoint, err error) error {
+		return fmt.Errorf("%s %s/%s: %w", what, ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
+	}
+
+	sort.SliceStable(oldPrimaries, func(i, j int) bool {
+		return oldPrimaries[i].RecordType != endpoint.RecordTypeA && oldPrimaries[j].RecordType == endpoint.RecordTypeA
+	})
+	var obsolete []string
+	for _, ep := range oldPrimaries {
+		for _, target := range sortedMapKeys(uniqueStrings(ep.Targets)) {
+			obsolete = append(obsolete, idx.match(ep.DNSName, ep.RecordType, target)...)
+		}
+	}
+
+	for _, ep := range newOwnership {
+		if err := p.createOwnership(ctx, ep, batch, idx, &work); err != nil {
+			return fail("create", ep, err)
+		}
+	}
+	for _, ep := range oldOwnership {
+		work = append(work, leftover{ownership: ep, protected: idx.protectedSet(ep, batch.changes.Delete), existed: true})
+	}
+	for _, ep := range newPrimaries {
+		for _, target := range ep.Targets {
+			in, err := p.recordInput(ep, target)
+			if err != nil {
+				return fail("replace the records of", ep, err)
+			}
+			for in.Type == endpoint.RecordTypeCNAME && len(obsolete) > 1 {
+				if err := p.deleteIndexedRecord(ctx, idx, obsolete[0], "delete-on-type-change"); err != nil {
+					return fail("make room for", ep, err)
 				}
-				return fmt.Errorf("update %s/%s: %w", pair.ownershipNew.DNSName, pair.ownershipNew.RecordType, err)
+				obsolete = obsolete[1:]
 			}
-			if err := p.updateEndpoint(ctx, pair.primaryOld, pair.primaryNew, &idx); err != nil {
-				p.enqueueOwnershipCleanup(pendingOwnershipCleanup{
-					ownership: pair.ownershipNew,
-					protected: pair.primaryNew,
-				})
-				if cleanupErr := p.drainPendingOwnershipCleanups(ctx); cleanupErr != nil {
-					err = errors.Join(err, fmt.Errorf("reconcile generated ownership TXT: %w", cleanupErr))
-				}
-				return fmt.Errorf("update %s/%s: %w", pair.primaryNew.DNSName, pair.primaryNew.RecordType, err)
+			if len(obsolete) > 0 && len(idx.match(ep.DNSName, ep.RecordType, target)) == 0 {
+				err = p.replaceRecord(ctx, ep, target, obsolete[0], idx, "replace-on-type-change")
+				obsolete = obsolete[1:]
+			} else {
+				err = p.convergeTarget(ctx, ep, target, idx, "create-on-type-change", "edit-on-type-change")
 			}
-		}
-	} else {
-		for i, newEP := range changes.UpdateNew {
-			if err := p.updateEndpoint(ctx, changes.UpdateOld[i], newEP, &idx); err != nil {
-				return fmt.Errorf("update %s/%s: %w", newEP.DNSName, newEP.RecordType, err)
+			if err != nil {
+				return fail("replace the records of", ep, err)
 			}
 		}
 	}
-
-	// ExternalDNS's TXT registry appends ownership records after the records
-	// they protect. Reverse that dependency before writing so an ambiguous main
-	// create can never leave an unowned record. If a later create fails, newly
-	// created ownership records are conditionally rolled back only after a fresh
-	// retrieve confirms that no protected primary exists.
-	createdOwnership := make([]pendingOwnershipCleanup, 0)
-	for _, ep := range ownershipFirstCreates(changes.Create) {
-		createdTargets, err := p.createEndpoint(ctx, ep, &idx)
-		if isRegistryOwnershipTXT(ep) {
-			protected := protectedEndpointForOwnership(ep, changes.Create)
-			for _, target := range createdTargets {
-				ownership := ep.DeepCopy()
-				ownership.Targets = endpoint.Targets{target}
-				createdOwnership = append(createdOwnership, pendingOwnershipCleanup{
-					ownership: ownership,
-					protected: protected.DeepCopy(),
-				})
-			}
+	for _, id := range obsolete {
+		if err := p.deleteIndexedRecord(ctx, idx, id, "delete-on-type-change"); err != nil {
+			return fail("finish the change to", newPrimaries[0], err)
 		}
-		if err != nil {
-			cleanupErr := p.rollbackCreatedOwnership(ctx, createdOwnership)
-			if cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("rollback generated ownership TXT records: %w", cleanupErr))
-			}
-			return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, err)
+	}
+	for _, ep := range oldOwnership {
+		if err := p.deleteOwnership(ctx, ep, idx); err != nil {
+			return fail("delete", ep, err)
 		}
 	}
 	return nil
 }
 
-func ownershipFirstCreates(creates []*endpoint.Endpoint) []*endpoint.Endpoint {
-	ordered := make([]*endpoint.Endpoint, 0, len(creates))
-	for _, ep := range creates {
-		if isRegistryOwnershipTXT(ep) {
-			ordered = append(ordered, ep)
+// applyDeletes removes one name's records. The TXT registry sends deletes as
+// [primaries..., ownership TXTs...]. Each pair is processed together, the record
+// before its ownership record, so that what remains after a failure is still
+// recognized as ExternalDNS's own.
+func (p *Provider) applyDeletes(ctx context.Context, batch *nameBatch, idx *index) error {
+	pairs, paired, err := registryDeletePairs(batch.changes.Delete)
+	if err != nil {
+		return validationErrorf("delete layout: %v", err)
+	}
+	if !paired {
+		// Provider-only callers do not necessarily use the TXT registry.
+		for _, ep := range batch.changes.Delete {
+			if err := p.deleteEndpoint(ctx, ep, idx); err != nil {
+				return fmt.Errorf("delete %s/%s: %w", ep.DNSName, ep.RecordType, err)
+			}
+		}
+		return nil
+	}
+	for _, pair := range pairs {
+		work := leftover{
+			ownership: pair.ownership,
+			protected: recordSet{pair.primary.DNSName, pair.primary.RecordType},
+			existed:   true,
+		}
+		if err := p.deleteEndpoint(ctx, pair.primary, idx); err != nil {
+			return fmt.Errorf("delete %s/%s: %w", pair.primary.DNSName, pair.primary.RecordType,
+				p.settle(ctx, batch.name, err, work))
+		}
+		if err := p.deleteOwnership(ctx, pair.ownership, idx); err != nil {
+			return fmt.Errorf("delete %s/%s: %w", pair.ownership.DNSName, pair.ownership.RecordType,
+				p.settle(ctx, batch.name, err, work))
 		}
 	}
-	for _, ep := range creates {
-		if !isRegistryOwnershipTXT(ep) {
-			ordered = append(ordered, ep)
+	return nil
+}
+
+// applyUpdates converges one name's existing records. The TXT registry appends
+// ownership updates in the same paired layout as deletes. Each ownership record
+// is converged before its primary, so a failed primary mutation never becomes
+// unowned. An update never takes the last record away, so a failed one leaves
+// nothing to settle unless the record was missing to begin with.
+func (p *Provider) applyUpdates(ctx context.Context, batch *nameBatch, idx *index) error {
+	updateOld, updateNew := batch.changes.UpdateOld, batch.changes.UpdateNew
+	pairs, paired, err := registryUpdatePairs(updateOld, updateNew)
+	if err != nil {
+		return validationErrorf("update layout: %v", err)
+	}
+	if !paired {
+		for i, newEP := range updateNew {
+			if err := p.updateEndpoint(ctx, updateOld[i], newEP, idx); err != nil {
+				return fmt.Errorf("update %s/%s: %w", newEP.DNSName, newEP.RecordType, err)
+			}
+		}
+		return nil
+	}
+	for _, pair := range pairs {
+		set := recordSet{pair.primaryNew.DNSName, pair.primaryNew.RecordType}
+		var work []leftover
+		if !idx.has(set) {
+			work = []leftover{{ownership: pair.ownershipNew, protected: set}}
+		}
+		if err := p.writeOwnership(ctx, pair.ownershipNew, pair.ownershipOld, idx); err != nil {
+			return fmt.Errorf("update %s/%s: %w", pair.ownershipNew.DNSName, pair.ownershipNew.RecordType,
+				p.settle(ctx, batch.name, err, work...))
+		}
+		if err := p.updateEndpoint(ctx, pair.primaryOld, pair.primaryNew, idx); err != nil {
+			return fmt.Errorf("update %s/%s: %w", pair.primaryNew.DNSName, pair.primaryNew.RecordType,
+				p.settle(ctx, batch.name, err, work...))
 		}
 	}
-	return ordered
+	return nil
+}
+
+// applyCreates creates one name's records. ExternalDNS's TXT registry appends
+// ownership records after the records they protect. They are written first
+// instead, so a record can never exist without its owner. If a later create
+// fails, those that protect nothing are removed again.
+func (p *Provider) applyCreates(ctx context.Context, batch *nameBatch, idx *index) error {
+	primaries, ownership := splitOwnership(batch.changes.Create)
+	var work []leftover
+	for _, ep := range ownership {
+		if err := p.createOwnership(ctx, ep, batch, idx, &work); err != nil {
+			return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
+		}
+	}
+	for _, ep := range primaries {
+		for _, target := range ep.Targets {
+			if err := p.convergeTarget(ctx, ep, target, idx, "create", "edit-on-create"); err != nil {
+				return fmt.Errorf("create %s/%s: %w", ep.DNSName, ep.RecordType, p.settle(ctx, batch.name, err, work...))
+			}
+		}
+	}
+	return nil
 }
 
 type registryDeletePair struct {
@@ -498,68 +732,86 @@ func registryUpdatePairs(oldEndpoints, newEndpoints []*endpoint.Endpoint) ([]reg
 	return pairs, true, nil
 }
 
-// protectedEndpointForOwnership returns the most specific primary identity the
-// provider can infer without knowing the TXT registry's configurable mapper.
-// A complete v0.22 ownership suffix is positionally paired with the primary
-// prefix, which disambiguates same-name records of different types. A partial
-// suffix can omit already-existing markers; when its matching primary type is
-// genuinely ambiguous, an empty type deliberately makes cleanup conservative.
-func protectedEndpointForOwnership(ownership *endpoint.Endpoint, creates []*endpoint.Endpoint) *endpoint.Endpoint {
-	protected := &endpoint.Endpoint{DNSName: canonicalDNSName(ownership.Labels[endpoint.OwnedRecordLabelKey])}
-	ownershipStart := -1
-	for i, candidate := range creates {
-		if isRegistryOwnershipTXT(candidate) {
-			ownershipStart = i
-			break
-		}
-	}
-	if ownershipStart > 0 && len(creates)-ownershipStart == ownershipStart {
-		for i, candidate := range creates[ownershipStart:] {
-			if candidate == ownership && creates[i].DNSName == protected.DNSName {
-				protected.RecordType = creates[i].RecordType
-				return protected
-			}
-		}
-	}
-	for _, candidate := range creates {
-		if candidate == nil || isRegistryOwnershipTXT(candidate) || candidate.DNSName != protected.DNSName {
+// AdjustEndpoints canonicalizes desired endpoints before ExternalDNS compares
+// them with the current records, and raises TTLs to Porkbun's 600-second floor.
+//
+// An endpoint this provider cannot represent is not an error for the request:
+// that would make ExternalDNS exit and stop DNS sync for every name. It goes back
+// with its details unchanged, and its name is remembered. ExternalDNS may still
+// drop it, because its filters do not match the spelling or the type, and then
+// plan nothing but the deletion of the record that is live today. So
+// ApplyChanges refuses every change to a remembered name, whatever it is.
+func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	rejected := map[string]error{}
+	usable := map[string]bool{}
+	unsupported := map[string]error{}
+	for _, ep := range eps {
+		if ep == nil || !p.Manages(ep.DNSName) {
 			continue
 		}
-		if protected.RecordType == "" {
-			protected.RecordType = candidate.RecordType
+		key := plannerKey(ep.DNSName)
+		if !managedType(ep.RecordType) {
+			// Not an error by itself. ExternalDNS ignores the types it was not told
+			// to manage, and the name may have other records that it does manage.
+			unsupported[ep.DNSName] = fmt.Errorf("unsupported record type %q", ep.RecordType)
 			continue
 		}
-		if protected.RecordType != candidate.RecordType {
-			protected.RecordType = ""
-			break
+		// adjustEndpoint replaces the slices it changes, so a shallow copy is
+		// enough to leave ep untouched when it fails.
+		adjusted := *ep
+		err := p.adjustEndpoint(&adjusted, canonicalDNSName(ep.DNSName))
+		if err == nil {
+			*ep = adjusted
+			usable[key] = true
+			continue
+		}
+		log.WithFields(log.Fields{
+			"name": ep.DNSName, "type": ep.RecordType, "resource": ep.Labels[endpoint.ResourceLabelKey],
+		}).WithError(err).Warn("endpoint cannot be published at Porkbun; its DNS name will be left as it is")
+		for _, spelling := range spellings(ep.DNSName) {
+			rejected[spelling] = err
+		}
+		// Use the spelling ExternalDNS compares with, so that it normally sees a
+		// change of the current record instead of an unrelated name.
+		ep.DNSName = plannerName(ep.DNSName)
+		ep.RecordType = strings.ToUpper(strings.TrimSpace(ep.RecordType))
+	}
+	// If a source asks for nothing but unsupported types, the plan for that name
+	// is to delete whatever it has now, and nothing would take its place.
+	for name, err := range unsupported {
+		if usable[plannerKey(name)] {
+			continue
+		}
+		if p.logged.first("type " + name + " " + err.Error()) {
+			log.WithField("name", name).WithError(err).Warn("no endpoint for this name can be published at Porkbun; it will be left as it is")
+		}
+		for _, spelling := range spellings(name) {
+			rejected[spelling] = err
 		}
 	}
-	return protected
+	p.rejectedMu.Lock()
+	p.rejected = rejected
+	p.rejectedMu.Unlock()
+	return eps, nil
 }
 
-// AdjustEndpoints lets a provider tweak desired endpoints before they're stored.
-// Most providers no-op this, but Porkbun has a 600s minimum TTL — we bump
-// anything below that.
-func (p *Provider) AdjustEndpoints(eps []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
-	for i, ep := range eps {
-		if ep == nil {
-			continue
-		}
-		name := canonicalDNSName(ep.DNSName)
-		if !p.nameInScope(name) {
-			continue
-		}
-		if err := p.adjustEndpoint(ep, name); err != nil {
-			return nil, validationErrorf("adjust[%d]: %v", i, err)
+// holdRejected holds every name for which the latest AdjustEndpoints got an
+// endpoint it could not represent. ExternalDNS calls it in every cycle, before
+// ApplyChanges.
+func (p *Provider) holdRejected(batches []*nameBatch) {
+	p.rejectedMu.Lock()
+	defer p.rejectedMu.Unlock()
+	for _, batch := range batches {
+		if err, ok := p.rejected[batch.name]; ok {
+			batch.hold(fmt.Errorf("an endpoint for this name cannot be published: %w", err))
 		}
 	}
-	return eps, nil
 }
 
 // ----- internals -----
 
-func (p *Provider) cachedRetrieve(ctx context.Context) ([]porkbun.Record, error) {
-	if recs, ok := p.cache.get(); ok {
+func (p *Provider) cachedRetrieve(ctx context.Context, maxAge time.Duration) ([]porkbun.Record, error) {
+	if recs, ok := p.cache.get(maxAge); ok {
 		return recs, nil
 	}
 	recs, err := p.client.Retrieve(ctx, p.domain)
@@ -570,250 +822,36 @@ func (p *Provider) cachedRetrieve(ctx context.Context) ([]porkbun.Record, error)
 	return recs, nil
 }
 
-func ownershipCleanupKey(cleanup pendingOwnershipCleanup) string {
-	return strings.Join([]string{
-		cleanup.ownership.DNSName,
-		cleanup.ownership.RecordType,
-		strings.Join(cleanup.ownership.Targets, "\x1e"),
-		cleanup.protected.DNSName,
-		cleanup.protected.RecordType,
-	}, "\x1f")
+// warnUnreadable logs a record that cannot be decoded, once for as long as it
+// stays the same. Records runs several times a minute.
+func (p *Provider) warnUnreadable(r porkbun.Record, err error) {
+	key := strings.Join([]string{r.ID, r.Name, r.Type, r.Prio, r.Content}, "\x1f")
+	if !p.logged.first("record " + key) {
+		return
+	}
+	log.WithFields(log.Fields{"id": r.ID, "name": r.Name, "type": r.Type}).WithError(err).
+		Warn("ignoring a Porkbun record this provider cannot read; its name and type will not be changed")
 }
 
-func ownershipRepairKey(repair pendingOwnershipRepair) string {
-	return strings.Join([]string{
-		repair.old.DNSName,
-		repair.old.RecordType,
-		strings.Join(repair.old.Targets, "\x1e"),
-		repair.new.DNSName,
-		repair.new.RecordType,
-		strings.Join(repair.new.Targets, "\x1e"),
-		repair.protected.DNSName,
-		repair.protected.RecordType,
-	}, "\x1f")
-}
-
-func (p *Provider) enqueueOwnershipCleanup(cleanup pendingOwnershipCleanup) {
-	p.cleanupMu.Lock()
-	defer p.cleanupMu.Unlock()
-
-	if p.pendingOwnershipCleanups == nil {
-		p.pendingOwnershipCleanups = make(map[string]pendingOwnershipCleanup)
-	}
-	cleanup.ownership = cleanup.ownership.DeepCopy()
-	cleanup.protected = cleanup.protected.DeepCopy()
-	p.pendingOwnershipCleanups[ownershipCleanupKey(cleanup)] = cleanup
-}
-
-func (p *Provider) enqueueOwnershipRepair(repair pendingOwnershipRepair) {
-	p.cleanupMu.Lock()
-	defer p.cleanupMu.Unlock()
-
-	if p.pendingOwnershipRepairs == nil {
-		p.pendingOwnershipRepairs = make(map[string]pendingOwnershipRepair)
-	}
-	repair.old = repair.old.DeepCopy()
-	repair.new = repair.new.DeepCopy()
-	repair.protected = repair.protected.DeepCopy()
-	p.pendingOwnershipRepairs[ownershipRepairKey(repair)] = repair
-}
-
-func (p *Provider) reconcileOwnershipDeleteFailure(ctx context.Context, pair registryDeletePair, applyErr error) error {
-	p.enqueueOwnershipCleanup(pendingOwnershipCleanup{
-		ownership: pair.ownership,
-		protected: pair.primary,
-	})
-	if cleanupErr := p.drainPendingOwnershipCleanups(ctx); cleanupErr != nil {
-		return errors.Join(applyErr, fmt.Errorf("reconcile generated ownership TXT: %w", cleanupErr))
-	}
-	return applyErr
-}
-
-func (p *Provider) rollbackCreatedOwnership(ctx context.Context, cleanups []pendingOwnershipCleanup) error {
-	if p.dryRun {
-		return nil
-	}
-	for _, cleanup := range cleanups {
-		p.enqueueOwnershipCleanup(cleanup)
-	}
-	return p.drainPendingOwnershipCleanups(ctx)
-}
-
-// drainPendingOwnershipCleanups uses a fresh read, never the provider cache.
-// It reconciles mixed ownership updates and removes an ownership record only
-// when the protected primary is confirmed absent. Failed work remains queued
-// and makes Records fail closed so the TXT registry cannot successfully
-// observe and then forget an invisible orphan.
-func (p *Provider) drainPendingOwnershipCleanups(ctx context.Context) error {
-	p.cleanupMu.Lock()
-	defer p.cleanupMu.Unlock()
-
-	if len(p.pendingOwnershipCleanups) == 0 && len(p.pendingOwnershipRepairs) == 0 {
-		return nil
-	}
-
-	p.cache.invalidate()
-	records, err := p.client.Retrieve(ctx, p.domain)
-	if err != nil {
-		return fmt.Errorf("retrieve before ownership cleanup: %w", err)
-	}
-	idx, err := indexRecords(p.scopedRecords(records))
-	if err != nil {
-		return fmt.Errorf("index before ownership cleanup: %w", err)
-	}
-
-	repairKeys := make([]string, 0, len(p.pendingOwnershipRepairs))
-	for key := range p.pendingOwnershipRepairs {
-		repairKeys = append(repairKeys, key)
-	}
-	sort.Strings(repairKeys)
-	for _, key := range repairKeys {
-		repair := p.pendingOwnershipRepairs[key]
-		if err := p.reconcilePendingOwnershipRepair(ctx, repair, &idx); err != nil {
-			p.cache.invalidate()
-			return fmt.Errorf("repair %s/%s: %w", repair.new.DNSName, repair.new.RecordType, err)
-		}
-		delete(p.pendingOwnershipRepairs, key)
-	}
-
-	keys := make([]string, 0, len(p.pendingOwnershipCleanups))
-	for key := range p.pendingOwnershipCleanups {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		cleanup := p.pendingOwnershipCleanups[key]
-		if protectedRecordExists(&idx, cleanup) {
-			// The marker is still needed by its protected record. Preserve it and
-			// resolve the pending item.
-			delete(p.pendingOwnershipCleanups, key)
-			continue
-		}
-		if err := p.deleteEndpoint(ctx, cleanup.ownership, &idx); err != nil {
-			p.cache.invalidate()
-			return fmt.Errorf("delete %s/%s: %w", cleanup.ownership.DNSName, cleanup.ownership.RecordType, err)
-		}
-		delete(p.pendingOwnershipCleanups, key)
-	}
-	p.cache.invalidate()
-	return nil
-}
-
-func (p *Provider) reconcilePendingOwnershipRepair(ctx context.Context, repair pendingOwnershipRepair, idx *index) error {
-	primaryPresent := protectedRecordExists(idx, pendingOwnershipCleanup{
-		ownership: repair.new,
-		protected: repair.protected,
-	})
-	if !primaryPresent {
-		if err := p.deleteEndpoint(ctx, repair.old, idx); err != nil {
-			return err
-		}
-		if repair.old.Targets[0] != repair.new.Targets[0] {
-			if err := p.deleteEndpoint(ctx, repair.new, idx); err != nil {
-				return err
+// sortTargets orders targets for a stable view. ExternalDNS's TXT registry only
+// looks at the first value of a TXT record, so an ownership value goes ahead of
+// any other text that shares its name. Otherwise a site-verification string
+// that sorts earlier would hide who owns the record.
+func sortTargets(ep *endpoint.Endpoint) {
+	sort.Slice(ep.Targets, func(i, j int) bool {
+		if ep.RecordType == endpoint.RecordTypeTXT {
+			_, iOwner := heritageOwner(ep.Targets[i])
+			_, jOwner := heritageOwner(ep.Targets[j])
+			if iOwner != jOwner {
+				return iOwner
 			}
 		}
-		return nil
-	}
-
-	oldTarget, newTarget := repair.old.Targets[0], repair.new.Targets[0]
-	oldIDs := idx.match(repair.old.DNSName, repair.old.RecordType, oldTarget)
-	newIDs := idx.match(repair.new.DNSName, repair.new.RecordType, newTarget)
-	if oldTarget == newTarget {
-		_, err := p.convergeTarget(ctx, repair.new, newTarget, idx, "create-ownership-repair", "edit-ownership-repair")
-		return err
-	}
-	if (len(oldIDs) > 0) != (len(newIDs) > 0) {
-		// Exactly one ownership value still protects the untouched primary, so
-		// the next ExternalDNS reconciliation can safely retry the update.
-		return nil
-	}
-	if len(oldIDs) == 0 {
-		_, err := p.convergeTarget(ctx, repair.new, newTarget, idx, "create-ownership-repair", "edit-ownership-repair")
-		return err
-	}
-	if err := p.editOwnershipTargets(ctx, repair.new, newTarget, oldIDs, idx); err != nil {
-		return err
-	}
-	_, err := p.convergeTarget(ctx, repair.new, newTarget, idx, "create-ownership-repair", "edit-ownership-repair")
-	return err
-}
-
-func (p *Provider) editOwnershipTargets(
-	ctx context.Context,
-	newEP *endpoint.Endpoint,
-	newTarget string,
-	ids []string,
-	idx *index,
-) error {
-	in, err := p.recordInput(newEP, newTarget)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		log.WithFields(log.Fields{
-			"action": "edit-ownership-on-update", "name": newEP.DNSName,
-			"type": newEP.RecordType, "target": newTarget, "id": id, "dry_run": p.dryRun,
-		}).Info("apply")
-		if !p.dryRun {
-			if err := p.client.Edit(ctx, p.domain, id, in); err != nil {
-				return err
-			}
-		}
-		if err := idx.replace(id, newEP.DNSName, in); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// protectedRecordExists reports whether the exact managed record protected by
-// an ownership marker is present. ExternalDNS v0.22 always type-qualifies its
-// generated TXT names, so a same-name sibling of a different type must not keep
-// an orphaned marker alive. An empty protected type remains conservative for a
-// genuinely ambiguous caller-supplied batch.
-func protectedRecordExists(idx *index, cleanup pendingOwnershipCleanup) bool {
-	name := canonicalDNSName(cleanup.protected.DNSName)
-	recordType := strings.ToUpper(strings.TrimSpace(cleanup.protected.RecordType))
-	if name == "" {
-		return true
-	}
-	if recordType != "" && name == cleanup.ownership.DNSName && recordType == cleanup.ownership.RecordType {
-		// Provider state cannot distinguish a colliding TXT primary from its
-		// ownership marker, so deletion would not be safe.
-		return true
-	}
-	for key, ids := range idx.byKey {
-		if len(ids) == 0 || key.name != name {
-			continue
-		}
-		if recordType == "" || key.recType == recordType {
-			return true
-		}
-	}
-	return false
+		return ep.Targets[i] < ep.Targets[j]
+	})
 }
 
 func (p *Provider) inFilter(name string) bool {
 	return matchesExplicitFilters(p.include, canonicalDNSName(name))
-}
-
-// createEndpoint creates one Porkbun record per target and reports targets for
-// which Create was attempted while the record was absent. The API may commit a
-// request even when the client receives an error, so failure recovery confirms
-// actual state with a fresh Retrieve.
-func (p *Provider) createEndpoint(ctx context.Context, ep *endpoint.Endpoint, idx *index) ([]string, error) {
-	createdTargets := make([]string, 0, len(ep.Targets))
-	for _, target := range ep.Targets {
-		attempted, err := p.convergeTarget(ctx, ep, target, idx, "create", "edit-on-create")
-		if attempted {
-			createdTargets = append(createdTargets, target)
-		}
-		if err != nil {
-			return createdTargets, err
-		}
-	}
-	return createdTargets, nil
 }
 
 // convergeTarget ensures one exact Porkbun record exists for an endpoint
@@ -826,10 +864,10 @@ func (p *Provider) convergeTarget(
 	idx *index,
 	createAction string,
 	editAction string,
-) (bool, error) {
+) error {
 	in, err := p.recordInput(ep, target)
 	if err != nil {
-		return false, err
+		return err
 	}
 	ids := idx.match(ep.DNSName, ep.RecordType, target)
 	if len(ids) == 0 {
@@ -838,45 +876,35 @@ func (p *Provider) convergeTarget(
 			"target": target, "ttl": in.TTL, "dry_run": p.dryRun,
 		}).Info("apply")
 		if p.dryRun {
-			return true, idx.replace(dryRunRecordID(ep, target), ep.DNSName, in)
+			return idx.replace(dryRunRecordID(ep, target), ep.DNSName, in)
 		}
 		id, err := p.client.Create(ctx, p.domain, in)
 		if err != nil {
-			return true, err
+			return err
 		}
-		return true, idx.replace(id, ep.DNSName, in)
+		return idx.replace(id, ep.DNSName, in)
 	}
 
 	keeper := preferredRecordID(ids, idx, in)
-	if recordMatchesInput(idx.byID[keeper], in) {
-		log.WithFields(log.Fields{
-			"action": "skip-existing", "name": ep.DNSName, "type": in.Type,
-			"target": target, "id": keeper, "dry_run": p.dryRun,
-		}).Info("apply")
-	} else {
-		log.WithFields(log.Fields{
-			"action": editAction, "name": ep.DNSName, "type": in.Type,
-			"target": target, "id": keeper, "ttl": in.TTL, "dry_run": p.dryRun,
-		}).Info("apply")
-		if !p.dryRun {
-			if err := p.client.Edit(ctx, p.domain, keeper, in); err != nil {
-				return false, err
-			}
-		}
-		if err := idx.replace(keeper, ep.DNSName, in); err != nil {
-			return false, err
-		}
-	}
-
+	// Remove copies before editing the keeper. The name keeps an answer either
+	// way, and the edit then never turns one record into a copy of another,
+	// which Porkbun refuses for creates and does not specify for edits.
 	for _, id := range ids {
 		if id == keeper {
 			continue
 		}
 		if err := p.deleteIndexedRecord(ctx, idx, id, "delete-duplicate"); err != nil {
-			return false, err
+			return err
 		}
 	}
-	return false, nil
+	if recordMatchesInput(idx.byID[keeper], in) {
+		log.WithFields(log.Fields{
+			"action": "skip-existing", "name": ep.DNSName, "type": in.Type,
+			"target": target, "id": keeper, "dry_run": p.dryRun,
+		}).Info("apply")
+		return nil
+	}
+	return p.replaceRecord(ctx, ep, target, keeper, idx, editAction)
 }
 
 func dryRunRecordID(ep *endpoint.Endpoint, target string) string {
@@ -956,6 +984,12 @@ func (p *Provider) deleteIndexedRecord(ctx context.Context, idx *index, id, acti
 // updateEndpoint converges each external target to exactly one Porkbun record.
 // This both handles target additions/removals and repairs duplicate records. A
 // matching record with the desired TTL is preferred as the keeper.
+//
+// A record whose target is going away is rewritten in place into a target that
+// is new, so the name keeps resolving throughout and a rejected change leaves
+// the old answer standing. Deleting first would leave a single-target name with
+// no record until the create succeeded, and resolvers cache that absence.
+// Records are only deleted once every new target is in place.
 func (p *Provider) updateEndpoint(ctx context.Context, oldEP, newEP *endpoint.Endpoint, idx *index) error {
 	var oldTargetList []string
 	if oldEP != nil {
@@ -964,42 +998,51 @@ func (p *Provider) updateEndpoint(ctx context.Context, oldEP, newEP *endpoint.En
 	oldTargets := uniqueStrings(oldTargetList)
 	newTargets := uniqueStrings(newEP.Targets)
 
+	var obsolete []string
 	for _, target := range sortedMapKeys(oldTargets) {
-		if _, keep := newTargets[target]; keep {
-			continue
-		}
-		for _, id := range idx.match(newEP.DNSName, newEP.RecordType, target) {
-			if err := p.deleteIndexedRecord(ctx, idx, id, "delete-on-update"); err != nil {
-				return err
-			}
+		if _, keep := newTargets[target]; !keep {
+			obsolete = append(obsolete, idx.match(newEP.DNSName, newEP.RecordType, target)...)
 		}
 	}
 
 	for _, target := range sortedMapKeys(newTargets) {
-		if _, err := p.convergeTarget(ctx, newEP, target, idx, "create-on-update", "edit-on-update"); err != nil {
+		if len(obsolete) > 0 && len(idx.match(newEP.DNSName, newEP.RecordType, target)) == 0 {
+			if err := p.replaceRecord(ctx, newEP, target, obsolete[0], idx, "replace-on-update"); err != nil {
+				return err
+			}
+			obsolete = obsolete[1:]
+			continue
+		}
+		if err := p.convergeTarget(ctx, newEP, target, idx, "create-on-update", "edit-on-update"); err != nil {
+			return err
+		}
+	}
+
+	for _, id := range obsolete {
+		if err := p.deleteIndexedRecord(ctx, idx, id, "delete-on-update"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// updateOwnershipEndpoint edits an existing ownership record in place whenever
-// its serialized labels change. This avoids a window with two distinct owner
-// values, which v0.22 would collapse and only partially delete.
-func (p *Provider) updateOwnershipEndpoint(ctx context.Context, oldEP, newEP *endpoint.Endpoint, idx *index) error {
-	oldTarget, newTarget := oldEP.Targets[0], newEP.Targets[0]
-	if oldTarget != newTarget {
-		oldIDs := idx.match(oldEP.DNSName, oldEP.RecordType, oldTarget)
-		if len(oldIDs) > 0 {
-			if err := p.editOwnershipTargets(ctx, newEP, newTarget, oldIDs, idx); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := p.convergeTarget(ctx, newEP, newTarget, idx, "create-ownership-on-update", "edit-ownership-on-update"); err != nil {
+// replaceRecord rewrites the record with the given ID, whatever its type, to
+// hold target.
+func (p *Provider) replaceRecord(ctx context.Context, ep *endpoint.Endpoint, target, id string, idx *index, action string) error {
+	in, err := p.recordInput(ep, target)
+	if err != nil {
 		return err
 	}
-	return nil
+	log.WithFields(log.Fields{
+		"action": action, "name": ep.DNSName, "type": in.Type,
+		"target": target, "id": id, "ttl": in.TTL, "dry_run": p.dryRun,
+	}).Info("apply")
+	if !p.dryRun {
+		if err := p.client.Edit(ctx, p.domain, id, in); err != nil {
+			return err
+		}
+	}
+	return idx.replace(id, ep.DNSName, in)
 }
 
 // subdomainOf turns "argocd.k3s.example.com" into "argocd.k3s" for zone "example.com".
@@ -1063,43 +1106,175 @@ func ttlString(ttl endpoint.TTL) string {
 
 // ----- record indexing -----
 
+// recordSet identifies the records that share one name and type, as
+// ExternalDNS sees them: an ALIAS is part of the CNAME set.
+type recordSet struct {
+	name, recType string
+}
+
 type recordKey struct {
 	name, recType, target string
 }
 
 type index struct {
-	byKey   map[recordKey][]string
-	byID    map[string]porkbun.Record
-	keyByID map[string]recordKey
+	byKey      map[recordKey][]string
+	byName     map[string]map[string]recordKey // name -> record ID -> key
+	byID       map[string]porkbun.Record
+	keyByID    map[string]recordKey
+	unreadable map[recordSet]error
+	foreign    map[string]string // name -> a type there that this provider does not manage
 }
 
-func indexRecords(records []porkbun.Record) (index, error) {
+// readRecord decodes one Porkbun record of a managed type. When it fails, the
+// record set still says where the unreadable record is.
+func readRecord(r porkbun.Record) (recordSet, string, error) {
+	set := recordSet{name: canonicalDNSName(r.Name), recType: strings.ToUpper(strings.TrimSpace(r.Type))}
+	if set.recType == "ALIAS" {
+		set.recType = endpoint.RecordTypeCNAME
+	}
+	if err := validateDNSName(set.name, true); err != nil {
+		return set, "", fmt.Errorf("invalid Porkbun record name %q: %w", r.Name, err)
+	}
+	_, target, err := recordToEndpointTarget(r)
+	if err != nil {
+		return set, "", fmt.Errorf("decode Porkbun record %s/%s id=%s: %w", set.name, r.Type, r.ID, err)
+	}
+	return set, target, nil
+}
+
+func indexRecords(records []porkbun.Record) index {
 	idx := index{
-		byKey:   map[recordKey][]string{},
-		byID:    map[string]porkbun.Record{},
-		keyByID: map[string]recordKey{},
+		byKey:      map[recordKey][]string{},
+		byName:     map[string]map[string]recordKey{},
+		byID:       map[string]porkbun.Record{},
+		keyByID:    map[string]recordKey{},
+		unreadable: map[recordSet]error{},
+		foreign:    map[string]string{},
 	}
 	for _, r := range records {
 		if !managedType(r.Type) {
+			idx.foreign[canonicalDNSName(r.Name)] = strings.ToUpper(strings.TrimSpace(r.Type))
 			continue
 		}
-		name := canonicalDNSName(r.Name)
-		if err := validateDNSName(name, true); err != nil {
-			return index{}, fmt.Errorf("record id=%s has invalid name %q: %w", r.ID, r.Name, err)
-		}
-		viewType, target, err := recordToEndpointTarget(r)
+		set, target, err := readRecord(r)
 		if err != nil {
-			return index{}, fmt.Errorf("record id=%s: %w", r.ID, err)
+			idx.unreadable[set] = err
+			continue
 		}
-		k := recordKey{name: name, recType: viewType, target: target}
-		idx.byKey[k] = append(idx.byKey[k], r.ID)
-		idx.byID[r.ID] = r
-		idx.keyByID[r.ID] = k
+		idx.add(r, recordKey{name: set.name, recType: set.recType, target: target})
 	}
-	for k := range idx.byKey {
-		sort.Strings(idx.byKey[k])
+	return idx
+}
+
+func (i *index) add(r porkbun.Record, k recordKey) {
+	i.byKey[k] = append(i.byKey[k], r.ID)
+	sort.Strings(i.byKey[k])
+	i.byID[r.ID] = r
+	i.keyByID[r.ID] = k
+	if i.byName[k.name] == nil {
+		i.byName[k.name] = map[string]recordKey{}
 	}
-	return idx, nil
+	i.byName[k.name][r.ID] = k
+}
+
+// checkCNAMEConflict refuses to create a CNAME at a name that keeps another
+// record, or any record at a name that keeps a CNAME. Porkbun never accepts
+// that. Left to Porkbun, each attempt would cost four requests and write an
+// ownership record only to remove it, on every cycle. It is a lasting state with
+// policy=upsert-only: ExternalDNS then asks for the new record type but not for
+// the removal of the old one.
+func (p *Provider) checkCNAMEConflict(changes *plan.Changes, idx *index) error {
+	creates, _ := splitOwnership(changes.Create)
+	if len(creates) == 0 {
+		return nil
+	}
+	// Records that the same batch replaces, or that already are what it wants.
+	settled := map[string]struct{}{}
+	for _, eps := range [][]*endpoint.Endpoint{changes.Delete, creates} {
+		for _, ep := range eps {
+			for _, target := range ep.Targets {
+				for _, id := range idx.match(ep.DNSName, ep.RecordType, target) {
+					settled[id] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, ep := range creates {
+		in, err := p.recordInput(ep, ep.Targets[0])
+		if err != nil {
+			return err
+		}
+		if foreign, ok := idx.foreign[ep.DNSName]; ok && in.Type == endpoint.RecordTypeCNAME {
+			return validationErrorf("%s cannot have a CNAME record beside its %s record", ep.DNSName, foreign)
+		}
+		for id := range idx.byName[ep.DNSName] {
+			if _, ok := settled[id]; ok {
+				continue
+			}
+			// The Porkbun type matters here: an ALIAS may share its name.
+			if existing := strings.ToUpper(strings.TrimSpace(idx.byID[id].Type)); in.Type == endpoint.RecordTypeCNAME || existing == endpoint.RecordTypeCNAME {
+				return validationErrorf("%s cannot have a %s record beside its %s record, which this plan does not remove", ep.DNSName, in.Type, existing)
+			}
+		}
+	}
+	return nil
+}
+
+// checkReadable refuses to touch a set that holds a record this provider cannot
+// read. Records leaves such a record out, so the plan does not know about it.
+func (i *index) checkReadable(changes *plan.Changes) error {
+	for _, ep := range allEndpoints(changes) {
+		if err, ok := i.unreadable[recordSet{ep.DNSName, ep.RecordType}]; ok {
+			return fmt.Errorf("the zone holds a record this provider cannot read: %w", err)
+		}
+	}
+	return nil
+}
+
+// zoneView describes the records of every DNS name in the zone, to tell whether
+// a name has changed between two reads. It covers all record types, managed or
+// not. TTLs are left out: a plan does no harm if only those have changed.
+type zoneView map[string]string
+
+func viewOf(records []porkbun.Record) zoneView {
+	lines := map[string][]string{}
+	for _, r := range records {
+		name := canonicalDNSName(r.Name)
+		lines[name] = append(lines[name], strings.Join(strings.Fields(strings.Join([]string{r.Type, r.Prio, r.Content}, " ")), " "))
+	}
+	view := make(zoneView, len(lines))
+	for name, of := range lines {
+		sort.Strings(of)
+		view[name] = strings.Join(of, "; ")
+	}
+	return view
+}
+
+// unchanged returns an error if a name in the plan, or one of its ownership
+// records, no longer has the records that ExternalDNS was told about. The view
+// behind a plan can be a minute old or more, long enough for a person or another
+// controller to step in. Acting on it could then delete or adopt a record that is
+// not ExternalDNS's. The name is planned again from a fresh read in the next
+// cycle, so this only ever delays a change.
+//
+// It cannot see a change made after the read. Porkbun has no conditional write
+// that would close that gap.
+func (v zoneView) unchanged(now zoneView, changes *plan.Changes) error {
+	for _, ep := range allEndpoints(changes) {
+		if before, after := v[ep.DNSName], now[ep.DNSName]; before != after {
+			return fmt.Errorf("%s changed after ExternalDNS read it, from [%s] to [%s]", ep.DNSName, before, after)
+		}
+	}
+	// ExternalDNS leaves the ownership record out of a create if there is one
+	// already. If any is gone by now, it may be the one this record needs.
+	if primaries, ownership := splitOwnership(changes.Create); len(ownership) < len(primaries) {
+		for name, before := range v {
+			if now[name] == "" && strings.Contains(before, "heritage=external-dns") {
+				return fmt.Errorf("the ownership record %s has disappeared since ExternalDNS read it", name)
+			}
+		}
+	}
+	return nil
 }
 
 func (i *index) match(name, recType, target string) []string {
@@ -1126,6 +1301,7 @@ func (i *index) remove(id string) {
 	}
 	delete(i.byID, id)
 	delete(i.keyByID, id)
+	delete(i.byName[k.name], id)
 }
 
 func (i *index) replace(id, name string, in porkbun.RecordInput) error {
@@ -1138,11 +1314,7 @@ func (i *index) replace(id, name string, in porkbun.RecordInput) error {
 	if err != nil {
 		return err
 	}
-	k := recordKey{name: r.Name, recType: viewType, target: target}
-	i.byKey[k] = append(i.byKey[k], id)
-	sort.Strings(i.byKey[k])
-	i.byID[id] = r
-	i.keyByID[id] = k
+	i.add(r, recordKey{name: r.Name, recType: viewType, target: target})
 	return nil
 }
 
@@ -1152,18 +1324,19 @@ type recordCache struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	records []porkbun.Record
-	expires time.Time
+	read    time.Time // zero if there is nothing to use
 }
 
 func newRecordCache(ttl time.Duration) *recordCache { return &recordCache{ttl: ttl} }
 
-func (c *recordCache) get() ([]porkbun.Record, bool) {
-	if c == nil || c.ttl == 0 {
+// get returns the cached records unless they are older than maxAge or the TTL.
+func (c *recordCache) get(maxAge time.Duration) ([]porkbun.Record, bool) {
+	if c == nil {
 		return nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if time.Now().After(c.expires) {
+	if c.read.IsZero() || time.Since(c.read) >= min(maxAge, c.ttl) {
 		return nil, false
 	}
 	return c.records, true
@@ -1176,7 +1349,7 @@ func (c *recordCache) set(records []porkbun.Record) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.records = records
-	c.expires = time.Now().Add(c.ttl)
+	c.read = time.Now()
 }
 
 func (c *recordCache) invalidate() {
@@ -1185,5 +1358,54 @@ func (c *recordCache) invalidate() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.expires = time.Time{}
+	c.records, c.read = nil, time.Time{}
+}
+
+// opLock is a mutex that can be waited for with a deadline.
+type opLock chan struct{}
+
+func (l opLock) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l opLock) tryLock() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l opLock) unlock() { <-l }
+
+// onceSet remembers what has been logged already. Its keys come from Kubernetes
+// objects and from Porkbun, so it starts over when there are too many of them.
+type onceSet struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+const onceSetLimit = 1000
+
+// first reports whether key is new.
+func (s *onceSet) first(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[key]; ok {
+		return false
+	}
+	if s.seen == nil || len(s.seen) >= onceSetLimit {
+		s.seen = map[string]struct{}{}
+	}
+	s.seen[key] = struct{}{}
+	return true
 }

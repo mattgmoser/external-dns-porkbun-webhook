@@ -111,7 +111,7 @@ replace "$chart/README.md" 'install `' "$current" "$new" '`'
 replace "$chart/README.md" '/external-dns-porkbun-webhook/blob/v' "$current" "$new" '/'
 replace README.md '--version ' "$current" "$new" ''
 replace README.md 'install `' "$current" "$new" '`'
-replace README.md 'report chart `' "$current" "$new" '`'
+replace README.md 'oci://ghcr.io/mattgmoser/external-dns-porkbun-webhook:' "$current" "$new" $'\n' 1
 replace .github/workflows/ci.yaml '/external-dns-porkbun-webhook/blob/v' "$old_re" "$new_re" '/' 1
 
 # The same checks the release workflow applies to a tag, run on the staged copy.

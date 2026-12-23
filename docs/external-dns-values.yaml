@@ -12,9 +12,10 @@ image:
 
 # ExternalDNS v0.22.0 dropped the annotation-prefix fallback, and v0.24.0 keeps
 # that default. Keep the established prefix so upgrading does not hide
-# already-annotated hostnames from the controller; under policy=sync the
-# planner deletes records it can no longer see. Migrate annotations first, then
-# change this deliberately.
+# already-annotated hostnames from the controller; under policy=sync the planner
+# deletes records it can no longer see. To move to external-dns.kubernetes.io/,
+# set it together with extraArgs.enable-legacy-annotation-prefix: true, change
+# the annotations, and only then remove that flag.
 annotationPrefix: external-dns.alpha.kubernetes.io/
 
 provider:
@@ -22,7 +23,7 @@ provider:
   webhook:
     image:
       repository: ghcr.io/mattgmoser/external-dns-porkbun-webhook
-      tag: "0.8.0"
+      tag: "0.9.0"
       pullPolicy: IfNotPresent
     env:
       - name: PORKBUN_API_KEY
@@ -51,6 +52,8 @@ provider:
         value: "info"
       - name: LOG_FORMAT
         value: "json"
+      # "true" logs every write and makes none. ExternalDNS's own --dry-run flag
+      # does not stop a webhook provider from writing.
       - name: DRY_RUN
         value: "false"
     resources:
@@ -108,13 +111,10 @@ txtPrefix: external-dns-%{record_type}.
 interval: 1m
 logFormat: json
 
-# ExternalDNS defaults to a 15-second total webhook deadline, which is too
-# short for a rate-limited DNS provider or a multi-record plan. These values
-# are additive. Five minutes covers roughly 200 single-record mutations at
-# Porkbun's serialized request rate; multi-target changes or retries can need
-# longer, while ordinary reconciliations complete much sooner. ExternalDNS
-# v0.23 does not apply its generic batch-change-size setting to webhook
-# providers, so stage unusually large migrations and watch both containers.
+# Porkbun writes are serialized. The two timeouts form one five-minute total
+# webhook deadline. The webhook ends a longer batch itself after APPLY_TIMEOUT
+# and finishes it over the next cycles. APPLY_TIMEOUT is an optional entry of env
+# above, 4m30s by default; keep it 25 seconds or more below the deadline.
 extraArgs:
   webhook-provider-url: http://127.0.0.1:8888
   webhook-provider-read-timeout: 30s

@@ -4,15 +4,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
+	"golang.org/x/net/idna"
 	"sigs.k8s.io/external-dns/endpoint"
-	"sigs.k8s.io/external-dns/plan"
 
 	"github.com/mattgmoser/external-dns-porkbun-webhook/porkbun"
 )
@@ -26,6 +29,35 @@ const (
 	providerSpecificTTLDriftEnabled = "true"
 )
 
+// punycode converts a Unicode name to the form that records use. It is not
+// transitional: that would turn "straße" into the unrelated name "strasse".
+var punycode = idna.New(idna.MapForLookup(), idna.Transitional(false), idna.StrictDomainName(false))
+
+// plannerIDNA is the profile ExternalDNS compares names with (internal/idna).
+var plannerIDNA = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false))
+
+// plannerKey returns the form of a DNS name that ExternalDNS compares. Two names
+// with the same key are one name to its planner. Like ExternalDNS, it uses what
+// the conversion gives even if that reports an error.
+func plannerKey(name string) string {
+	key, _ := plannerIDNA.ToASCII(strings.TrimSpace(name))
+	return strings.TrimSuffix(key, ".")
+}
+
+// spellings returns every name in the zone that a source may mean by raw: the
+// name as written, as ExternalDNS compares it, and as today's punycode, which
+// differs from that for a few letters such as the German sharp s.
+func spellings(raw string) []string {
+	names := []string{canonicalDNSName(raw)}
+	if key := plannerKey(raw); !slices.Contains(names, key) {
+		names = append(names, key)
+	}
+	if ascii, err := punycode.ToASCII(names[0]); err == nil && !slices.Contains(names, ascii) {
+		names = append(names, ascii)
+	}
+	return names
+}
+
 // canonicalDNSName returns the representation used for endpoint and record
 // identity. DNS names are case-insensitive and a final root label is optional.
 func canonicalDNSName(name string) string {
@@ -36,6 +68,15 @@ func canonicalDomainFilter(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	childrenOnly := strings.HasPrefix(raw, ".")
 	name := canonicalDNSName(strings.TrimPrefix(raw, "."))
+	if !isASCII(name) {
+		// ExternalDNS's DomainFilter turns punycode into Unicode, so a filter for
+		// an internationalized zone arrives here in a form that no record has.
+		ascii, err := punycode.ToASCII(name)
+		if err != nil {
+			return "", fmt.Errorf("convert to punycode: %w", err)
+		}
+		name = ascii
+	}
 	if err := validateDNSName(name, false); err != nil {
 		return "", err
 	}
@@ -185,26 +226,30 @@ func effectiveTTL(ttl endpoint.TTL) int64 {
 	return int64(ttl)
 }
 
-// adjustEndpoint validates and normalizes a desired endpoint while keeping the
-// source's case and final dot in an ASCII DNSName. The ExternalDNS webhook
-// client re-attaches source objects by Endpoint.Key(), so a rewritten name
-// would drop that object's events and status. The planner and domain filters
-// already ignore ASCII case and a final dot, and ApplyChanges canonicalizes
-// names in validateEndpoint. Anything else is still rewritten:
+// plannerName returns a source's DNS name in a form that ExternalDNS matches with
+// the stored record, keeping the case and final dot of an ASCII name. The
+// ExternalDNS webhook client re-attaches source objects by Endpoint.Key(), so a
+// rewritten name would drop that object's events and status. The planner and
+// domain filters already ignore ASCII case and a final dot, and ApplyChanges
+// canonicalizes names in validateEndpoint. Anything else is still rewritten:
 //   - surrounding whitespace, which the domain filter does not ignore, so the
 //     planner would drop the endpoint and could delete its current record;
-//   - a non-ASCII name that validated only because strings.ToLower maps some
-//     letters, such as U+0130, to ASCII. ExternalDNS's IDNA mapping does not,
-//     so the original spelling would no longer match the stored record.
+//   - a non-ASCII name, because strings.ToLower maps some letters, such as
+//     U+0130, to ASCII. ExternalDNS's IDNA mapping does not, so the original
+//     spelling would no longer match the stored record.
+func plannerName(raw string) string {
+	if name := strings.TrimSpace(raw); isASCII(name) {
+		return name
+	}
+	return canonicalDNSName(raw)
+}
+
+// adjustEndpoint validates and normalizes a desired endpoint.
 func (p *Provider) adjustEndpoint(ep *endpoint.Endpoint, canonicalName string) error {
 	if err := validateDNSName(canonicalName, true); err != nil {
 		return fmt.Errorf("invalid DNS name %q: %w", ep.DNSName, err)
 	}
-	if name := strings.TrimSpace(ep.DNSName); isASCII(name) {
-		ep.DNSName = name
-	} else {
-		ep.DNSName = canonicalName
-	}
+	ep.DNSName = plannerName(ep.DNSName)
 	ep.RecordType = strings.ToUpper(strings.TrimSpace(ep.RecordType))
 	if ep.RecordType == "ALIAS" {
 		return fmt.Errorf("record type ALIAS must be represented as CNAME with providerSpecific alias=true")
@@ -219,6 +264,7 @@ func (p *Provider) adjustEndpoint(ep *endpoint.Endpoint, canonicalName string) e
 		return fmt.Errorf("TTL %d is outside the DNS uint32 range", ep.RecordTTL)
 	}
 	ep.RecordTTL = endpoint.TTL(effectiveTTL(ep.RecordTTL))
+	p.dropForeignProperties(ep)
 	if err := normalizeProviderSpecific(ep, true); err != nil {
 		return err
 	}
@@ -243,6 +289,28 @@ func (p *Provider) adjustEndpoint(ep *endpoint.Endpoint, canonicalName string) e
 	}
 	sortProviderSpecific(ep)
 	return nil
+}
+
+// dropForeignProperties removes provider metadata that means nothing to
+// Porkbun: webhook/* properties written for another webhook provider that
+// shares the same Ingress, the record-type hint for ExternalDNS's PTR support,
+// and alias on a record that is not a CNAME, which the alias annotation puts on
+// every endpoint of its resource. Keeping one would make the planner see a
+// permanent difference, because no Porkbun record can carry it.
+func (p *Provider) dropForeignProperties(ep *endpoint.Endpoint) {
+	kept := make(endpoint.ProviderSpecific, 0, len(ep.ProviderSpecific))
+	for _, property := range ep.ProviderSpecific {
+		if property.Name == providerSpecificAlias && ep.RecordType == endpoint.RecordTypeCNAME {
+			kept = append(kept, property)
+			continue
+		}
+		if p.logged.first("property " + property.Name) {
+			log.WithFields(log.Fields{
+				"property": property.Name, "name": ep.DNSName, "type": ep.RecordType,
+			}).Warn("ignoring a provider-specific property that does not apply to Porkbun; logged once per property")
+		}
+	}
+	ep.ProviderSpecific = kept
 }
 
 func normalizeProviderSpecific(ep *endpoint.Endpoint, desired bool) error {
@@ -314,51 +382,9 @@ func isRegistryOwnershipTXT(ep *endpoint.Endpoint) bool {
 		strings.TrimSpace(ep.Labels[endpoint.OwnedRecordLabelKey]) != ""
 }
 
-// validateChanges canonicalizes and validates the complete batch before
-// ApplyChanges performs even its initial retrieve. This prevents a later bad
-// endpoint from turning a batch into a partial write.
-func (p *Provider) validateChanges(changes *plan.Changes) error {
-	if changes == nil {
-		return validationErrorf("changes must not be nil")
-	}
-	if len(changes.UpdateOld) != len(changes.UpdateNew) {
-		return validationErrorf("updateOld and updateNew lengths differ (%d != %d)", len(changes.UpdateOld), len(changes.UpdateNew))
-	}
-
-	for i, ep := range changes.Create {
-		if err := p.validateEndpoint(ep, true); err != nil {
-			return validationErrorf("create[%d]: %v", i, err)
-		}
-	}
-	for i, ep := range changes.Delete {
-		if err := p.validateEndpoint(ep, false); err != nil {
-			return validationErrorf("delete[%d]: %v", i, err)
-		}
-	}
-	for i := range changes.UpdateOld {
-		oldEP, newEP := changes.UpdateOld[i], changes.UpdateNew[i]
-		if err := p.validateEndpoint(oldEP, false); err != nil {
-			return validationErrorf("updateOld[%d]: %v", i, err)
-		}
-		if err := p.validateEndpoint(newEP, true); err != nil {
-			return validationErrorf("updateNew[%d]: %v", i, err)
-		}
-		if oldEP.DNSName != newEP.DNSName || oldEP.RecordType != newEP.RecordType {
-			return validationErrorf("update[%d] changes identity from %s/%s to %s/%s", i, oldEP.DNSName, oldEP.RecordType, newEP.DNSName, newEP.RecordType)
-		}
-	}
-	if err := validateRegistryCreateLayout(changes.Create); err != nil {
-		return validationErrorf("create layout: %v", err)
-	}
-	if _, _, err := registryDeletePairs(changes.Delete); err != nil {
-		return validationErrorf("delete layout: %v", err)
-	}
-	if _, _, err := registryUpdatePairs(changes.UpdateOld, changes.UpdateNew); err != nil {
-		return validationErrorf("update layout: %v", err)
-	}
-	return nil
-}
-
+// validateEndpoint canonicalizes ep in place and rejects anything that cannot be
+// written losslessly. ApplyChanges runs it over the complete batch before its
+// first request, so an invalid endpoint cannot leave its own name half-written.
 func (p *Provider) validateEndpoint(ep *endpoint.Endpoint, desired bool) error {
 	if ep == nil {
 		return fmt.Errorf("endpoint must not be nil")
@@ -837,13 +863,8 @@ func uniqueStrings(values []string) map[string]struct{} {
 	return result
 }
 
-func sortedMapKeys(values map[string]struct{}) []string {
-	result := make([]string, 0, len(values))
-	for value := range values {
-		result = append(result, value)
-	}
-	sort.Strings(result)
-	return result
+func sortedMapKeys[V any](values map[string]V) []string {
+	return slices.Sorted(maps.Keys(values))
 }
 
 func preferredRecordID(ids []string, idx *index, desired porkbun.RecordInput) string {

@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "external-dns-porkbun-webhook values",
+  "description": "Every ExternalDNS and webhook setting belongs under external-dns. Without this check a setting placed beside it, such as txtPrefix, would be ignored without a message.",
+  "type": "object",
+  "properties": {
+    "external-dns": {
+      "description": "Values for the official ExternalDNS chart, which validates them with its own schema.",
+      "type": "object"
+    },
+    "migration": {
+      "type": "object",
+      "properties": {
+        "acknowledgeControllerReplacement": {
+          "description": "Confirms, for the first in-place upgrade from chart 0.3.0 or earlier, that no second writable controller remains.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "global": {
+      "description": "Set by a parent chart.",
+      "type": "object"
+    },
+    "enabled": {
+      "description": "For a parent chart that uses this value as the dependency condition.",
+      "type": "boolean"
+    }
+  },
+  "patternProperties": {
+    "^x-": {
+      "description": "Free for YAML anchors."
+    }
+  },
+  "additionalProperties": false
+}

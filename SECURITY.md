@@ -28,6 +28,10 @@ You'll get acknowledgement within 72 hours and a target resolution within 14 day
 
 The ExternalDNS webhook protocol does not authenticate callers. The supported deployment runs the webhook in the ExternalDNS Pod and binds its provider endpoint to `127.0.0.1:8888`; the separate `:8080` endpoint is for probes and metrics. Treat any deployment that exposes port `8888` to other Pods or networks as security-sensitive. The repository's old standalone chart is deprecated for this reason.
 
+## Checking a release
+
+From `0.9.0`, the image of every released chart has a signed build attestation, and chart packages are signed with GPG. [Verifying what you run](README.md#verifying-what-you-run) shows how to check both.
+
 ## What's out of scope
 
 - Vulnerabilities in upstream External-DNS - report those at https://github.com/kubernetes-sigs/external-dns/security

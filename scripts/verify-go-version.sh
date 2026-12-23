@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CI builds and tests with the Go release go.mod selects (setup-go reads the
-# toolchain line, or the go directive when there is none), while the published
-# image is built by the Dockerfile's golang stage. Dependabot bumps the
-# Dockerfile without the toolchain line, so require every golang image the
-# Dockerfile uses to name go.mod's release; otherwise CI would test one Go and
-# ship another.
+# The published image is built by the Dockerfile's golang stage, so CI has to
+# test with that same Go release. This check finds it and, in GitHub Actions,
+# passes it to setup-go as the step output "version". Every golang image the
+# Dockerfile uses must name one release, and it must not be older than the one
+# go.mod asks for (the higher of its go directive and toolchain line).
+# It may be newer: Dependabot moves the Dockerfile on its own, and a Go security
+# release has to be able to pass CI without a second, manual change to go.mod.
 #
 # This is not a Dockerfile parser, so it fails closed: anything it cannot
 # classify with certainty is rejected rather than skipped.
@@ -129,18 +130,21 @@ builder_versions="$(
     }
   ' "$dockerfile"
 )"
-# Go's own rule: the toolchain line wins, and without one the go directive
-# names the release. Either way it must be an exact MAJOR.MINOR.PATCH, because
-# a bare MAJOR.MINOR lets setup-go pick whichever patch release is newest.
+# Go refuses to build when it is older than the go directive, even if the
+# toolchain line names a lower release, so the higher of the two counts. It must
+# be an exact MAJOR.MINOR.PATCH, because a bare MAJOR.MINOR lets setup-go pick
+# whichever patch release is newest.
+go_version="$(awk '$1 == "go" { print $2; exit }' "$gomod")"
 toolchain_version="$(awk '$1 == "toolchain" { sub(/^go/, "", $2); print $2; exit }' "$gomod")"
 toolchain_source="toolchain line"
-if [[ -z "$toolchain_version" ]]; then
-  toolchain_version="$(awk '$1 == "go" { print $2; exit }' "$gomod")"
+newest="$(printf '%s\n%s\n' "$go_version" "$toolchain_version" | sort -V | tail -n1)"
+if [[ "$newest" == "$go_version" ]]; then
+  toolchain_version=$go_version
   toolchain_source="go directive"
 fi
 
 if [[ ! "$toolchain_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "$gomod must select an exact Go release (toolchain goMAJOR.MINOR.PATCH, or go MAJOR.MINOR.PATCH without a toolchain line), found $toolchain_source: ${toolchain_version:-<none>}" >&2
+  echo "$gomod must select an exact Go release (MAJOR.MINOR.PATCH in the higher of its go directive and toolchain line), found $toolchain_source: ${toolchain_version:-<none>}" >&2
   exit 1
 fi
 if [[ -z "$builder_versions" ]]; then
@@ -149,6 +153,7 @@ if [[ -z "$builder_versions" ]]; then
 fi
 
 status=0
+builder=''
 while IFS= read -r builder_version; do
   case "$builder_version" in
     '!directive '*)
@@ -176,9 +181,17 @@ while IFS= read -r builder_version; do
       status=1
       ;;
     *)
-      if [[ "$builder_version" != "$toolchain_version" ]]; then
-        echo "Go version mismatch: $dockerfile builds with $builder_version but $gomod selects go$toolchain_version ($toolchain_source)." >&2
-        echo "Align them: go get go@$builder_version, or go mod edit -toolchain=go$builder_version, or change the Dockerfile; then rerun CI." >&2
+      if [[ -n "$builder" && "$builder_version" != "$builder" ]]; then
+        echo "$dockerfile builds with both Go $builder and Go $builder_version; use one release" >&2
+        status=1
+      fi
+      builder=$builder_version
+      # Compare in a plain assignment: inside a condition a failing sort would
+      # be ignored.
+      newest="$(printf '%s\n%s\n' "$builder_version" "$toolchain_version" | sort -V | tail -n1)"
+      if [[ "$newest" != "$builder_version" ]]; then
+        echo "$dockerfile builds with Go $builder_version, but $gomod needs at least $toolchain_version ($toolchain_source)." >&2
+        echo "Move the golang image in $dockerfile to $toolchain_version or newer." >&2
         status=1
       fi
       ;;
@@ -188,4 +201,7 @@ if (( status != 0 )); then
   exit "$status"
 fi
 
-echo "Dockerfile and go.mod both use Go $toolchain_version"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "version=$builder" >> "$GITHUB_OUTPUT"
+fi
+echo "$dockerfile builds with Go $builder; $gomod needs at least $toolchain_version"

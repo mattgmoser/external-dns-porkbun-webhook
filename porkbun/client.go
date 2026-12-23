@@ -4,8 +4,12 @@
 // All endpoints are POST. Responses always include {"status":"SUCCESS"|"ERROR", "message":"..."}.
 //
 // The client transparently retries on 5xx and transient network errors with
-// exponential backoff, and respects Porkbun's documented per-key rate limits
-// (1 req/sec) by serializing concurrent calls.
+// exponential backoff. It serializes calls and spaces them more than a second
+// apart. Porkbun documents a larger budget, 20 requests per 2 seconds for each
+// key, but does not enforce it yet, and users of other clients still report
+// throttling when calls follow each other closely. After a 429 the client sends
+// nothing more until the time Porkbun asked for has passed, or five minutes if
+// that is sooner.
 package porkbun
 
 import (
@@ -29,10 +33,11 @@ import (
 const (
 	defaultBaseURL         = "https://api.porkbun.com/api/json/v3"
 	defaultUserAgent       = "external-dns-porkbun-webhook"
-	defaultRateMinGap      = 1100 * time.Millisecond // > 1 req/sec, with safety margin
+	defaultRateMinGap      = 1100 * time.Millisecond
 	defaultHTTPTimeout     = 10 * time.Second
 	defaultMaxRetries      = 2
 	maxServerRetryDelay    = 10 * time.Second
+	maxCooldown            = 5 * time.Minute // longest pause after a 429, whatever Porkbun asks for
 	maxErrorResponseBytes  = 64 << 10
 	idempotencyKeyByteSize = 16
 )
@@ -45,15 +50,28 @@ type Client struct {
 	userAgent    string
 	httpClient   *http.Client
 
-	// Rate limiting: Porkbun enforces ~1 req/sec per key. Serialize calls.
-	rateMu   sync.Mutex
-	lastCall time.Time
-	minGap   time.Duration
+	// Rate limiting. coolUntil is set by a 429 and holds back every call.
+	rateMu    sync.Mutex
+	lastCall  time.Time
+	coolUntil time.Time
+	minGap    time.Duration
 
 	// Retries
 	maxRetries int
 	maxBackoff time.Duration
+
+	onWarnings func([]string)
+	onRequest  func(operation, outcome string, err error)
 }
+
+// Outcomes passed to a request observer.
+const (
+	OutcomeSuccess     = "success"
+	OutcomeRejected    = "rejected"     // Porkbun gave a final refusal
+	OutcomeRateLimited = "rate_limited" // Porkbun asked the client to slow down
+	OutcomeFailed      = "failed"       // no usable answer, or a server error
+	OutcomeCanceled    = "canceled"     // the caller gave up first
+)
 
 // Option configures the client.
 type Option func(*Client)
@@ -74,6 +92,20 @@ func WithMinGap(d time.Duration) Option { return func(c *Client) { c.minGap = d 
 // WithMaxRetries sets the max number of retry attempts on transient errors.
 func WithMaxRetries(n int) Option { return func(c *Client) { c.maxRetries = n } }
 
+// WithRequestObserver is told about every request sent to Porkbun, retries
+// included: the operation (ping, retrieve, create, edit or delete), one of the
+// Outcome constants, and the error unless it succeeded.
+func WithRequestObserver(f func(operation, outcome string, err error)) Option {
+	return func(c *Client) { c.onRequest = f }
+}
+
+// WithWarningHandler receives the warnings Porkbun attaches to a successful
+// response. The important one says that the domain is not delegated to Porkbun's
+// nameservers, so that a write was stored but changes nothing that resolves.
+func WithWarningHandler(f func(warnings []string)) Option {
+	return func(c *Client) { c.onWarnings = f }
+}
+
 // New returns a Porkbun client. Pass options to override defaults.
 func New(apiKey, secretAPIKey string, opts ...Option) *Client {
 	c := &Client{
@@ -81,18 +113,16 @@ func New(apiKey, secretAPIKey string, opts ...Option) *Client {
 		secretAPIKey: secretAPIKey,
 		baseURL:      defaultBaseURL,
 		userAgent:    defaultUserAgent,
-		httpClient: &http.Client{
-			Timeout: defaultHTTPTimeout,
-		},
-		minGap:     defaultRateMinGap,
-		maxRetries: defaultMaxRetries,
-		maxBackoff: 8 * time.Second,
+		httpClient:   defaultHTTPClient(),
+		minGap:       defaultRateMinGap,
+		maxRetries:   defaultMaxRetries,
+		maxBackoff:   8 * time.Second,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	if c.httpClient == nil {
-		c.httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+		c.httpClient = defaultHTTPClient()
 	}
 	// Clone rather than mutate a caller-provided client. Porkbun requests carry
 	// credentials in their POST bodies, so following a 307/308 redirect could
@@ -101,6 +131,27 @@ func New(apiKey, secretAPIKey string, opts ...Option) *Client {
 	redirectSafeClient.CheckRedirect = rejectRedirect
 	c.httpClient = &redirectSafeClient
 	return c
+}
+
+// defaultHTTPClient speaks HTTP/1.1 only. When a connection dies silently, for
+// example because a router restarted, HTTP/2 keeps sending every retry down the
+// same dead connection until the kernel gives up on it about 15 minutes later
+// (golang/go#36026). HTTP/1.1 drops a connection whose request timed out, so the
+// next attempt opens a new one. Calls are serialized, so nothing is lost.
+//
+// Clone copies a TLS configuration that offers HTTP/2, and Protocols does not
+// take the offer back. Porkbun would accept it and answer in a protocol that
+// this client cannot read, so the configuration has to be reset.
+func defaultHTTPClient() *http.Client {
+	client := &http.Client{Timeout: defaultHTTPTimeout}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport := base.Clone() // keeps proxy settings and dial timeouts
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP1(true)
+		transport.TLSClientConfig = nil
+		client.Transport = transport
+	}
+	return client
 }
 
 // Record is a Porkbun DNS record.
@@ -130,9 +181,25 @@ type baseResponse struct {
 	Message   string `json:"message,omitempty"`
 	Code      string `json:"code,omitempty"`
 	RequestID string `json:"requestId,omitempty"`
+	// Warnings is documented as a list of strings. It stays raw here so that an
+	// unexpected shape cannot turn a successful write into a decoding failure.
+	Warnings json.RawMessage `json:"warnings,omitempty"`
 }
 
 func (r *baseResponse) responseBase() *baseResponse { return r }
+
+// warningText returns the warnings, or the raw value if it is not a list.
+func (r *baseResponse) warningText() []string {
+	raw := rawJSONText(r.Warnings)
+	if raw == "" {
+		return nil
+	}
+	var warnings []string
+	if json.Unmarshal(r.Warnings, &warnings) != nil {
+		return []string{raw}
+	}
+	return warnings
+}
 
 type retrieveResponse struct {
 	baseResponse
@@ -262,6 +329,16 @@ func (e *APIError) Error() string {
 	return prefix + ": " + message
 }
 
+// UncertainError wraps a failure after which the request may still take effect:
+// Porkbun received it, or may have, and never gave a final answer. A create that
+// timed out can still appear in the zone minutes later.
+type UncertainError struct{ Err error }
+
+func (e *UncertainError) Error() string { return e.Err.Error() }
+
+// Unwrap exposes the underlying failure.
+func (e *UncertainError) Unwrap() error { return e.Err }
+
 func checkStatus(r baseResponse) error {
 	if r.Status != "SUCCESS" {
 		return apiErrorFromResponse(0, r, nil)
@@ -279,30 +356,89 @@ func (c *Client) do(ctx context.Context, path string, body any, out any) error {
 		return fmt.Errorf("generating idempotency key: %w", err)
 	}
 
+	// Every attempt carries the same idempotency key, so a final answer to any
+	// of them settles the request. Without one, it may still be under way.
+	uncertain := false
+	fail := func(err error) error {
+		if uncertain {
+			return &UncertainError{Err: err}
+		}
+		return err
+	}
 	var lastErr error
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if attempt > 0 {
 			delay, retry := c.retryDelay(attempt, lastErr)
 			if !retry {
-				return lastErr
+				return fail(lastErr)
 			}
 			if err := waitContext(ctx, delay); err != nil {
-				return err
+				return fail(err)
 			}
 		}
 		if err := c.waitRate(ctx); err != nil {
-			return err
+			return fail(err)
 		}
 		err := c.doOnce(ctx, path, body, out, idempotencyKey)
+		c.observe(ctx, path, err)
 		if err == nil {
 			return nil
 		}
-		if !isRetryable(err) {
-			return err
+		var apiErr *APIError
+		switch {
+		case !errors.As(err, &apiErr):
+			uncertain = true // sent, but no usable reply
+		case !apiErr.Retryable:
+			return err // final
+		case apiErr.HTTPStatus != http.StatusTooManyRequests:
+			uncertain = true // failed part-way, or still running
 		}
+		if !isRetryable(err) {
+			return fail(err)
+		}
+		c.coolDown(err)
 		lastErr = err
 	}
-	return fmt.Errorf("after %d retries: %w", c.maxRetries, lastErr)
+	return fail(fmt.Errorf("after %d retries: %w", c.maxRetries, lastErr))
+}
+
+func (c *Client) observe(ctx context.Context, path string, err error) {
+	if c.onRequest == nil {
+		return
+	}
+	operation, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(path, "/"), "dns/"), "/")
+	outcome := OutcomeFailed
+	var apiErr *APIError
+	switch {
+	case err == nil:
+		outcome = OutcomeSuccess
+	case errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusTooManyRequests:
+		outcome = OutcomeRateLimited
+	case apiErr != nil && !apiErr.Retryable:
+		outcome = OutcomeRejected
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		// An attempt that times out by itself fails with the same error while the
+		// caller is still waiting. That is Porkbun's failure.
+		outcome = OutcomeCanceled
+	}
+	c.onRequest(operation, outcome, err)
+}
+
+// coolDown remembers how long Porkbun asked clients to stay away after a 429,
+// for every later call and not only for the retry of this one. It deliberately
+// ignores whatever goes beyond maxCooldown: a single bad header could otherwise
+// stop DNS updates for a day, while asking too early costs one more 429.
+func (c *Client) coolDown(err error) {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusTooManyRequests || apiErr.RetryAfter <= 0 {
+		return
+	}
+	until := time.Now().Add(min(apiErr.RetryAfter, maxCooldown))
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if until.After(c.coolUntil) {
+		c.coolUntil = until
+	}
 }
 
 // waitRate blocks until at least minGap has passed since the previous call.
@@ -320,8 +456,22 @@ func (c *Client) waitRate(ctx context.Context) error {
 			return err
 		}
 		now := time.Now()
-		wait := c.minGap - now.Sub(c.lastCall)
-		if c.lastCall.IsZero() || wait <= 0 {
+		if pause := c.coolUntil.Sub(now); pause > maxServerRetryDelay {
+			c.rateMu.Unlock()
+			return &APIError{
+				HTTPStatus: http.StatusTooManyRequests,
+				Code:       "RATE_LIMIT_EXCEEDED",
+				Message:    "not sent: still waiting out the rate limit Porkbun reported earlier",
+				Retryable:  true,
+				RetryAfter: pause,
+			}
+		}
+		next := c.coolUntil
+		if !c.lastCall.IsZero() && c.lastCall.Add(c.minGap).After(next) {
+			next = c.lastCall.Add(c.minGap)
+		}
+		wait := next.Sub(now)
+		if wait <= 0 {
 			c.lastCall = now
 			c.rateMu.Unlock()
 			return nil
@@ -436,8 +586,16 @@ func (c *Client) doOnce(ctx context.Context, path string, body any, out any, ide
 	}
 	if response, ok := responseTarget.(interface{ responseBase() *baseResponse }); ok {
 		base := response.responseBase()
-		if base.Status != "SUCCESS" {
+		switch base.Status {
+		case "SUCCESS":
+		case "ERROR":
 			return apiErrorFromResponse(resp.StatusCode, *base, resp.Header)
+		default:
+			// This is no refusal: nothing says that a write did not take place.
+			return transientDecodeError(ctx, fmt.Errorf("unknown status %q with message %q", base.Status, base.Message))
+		}
+		if warnings := base.warningText(); len(warnings) > 0 && c.onWarnings != nil {
+			c.onWarnings(warnings)
 		}
 	}
 	commitResponse()
@@ -483,7 +641,7 @@ func apiErrorFromHTTP(status int, header http.Header, body []byte) *APIError {
 	}
 	requestID := firstNonEmpty(envelope.RequestID, envelope.RequestIDUpper, envelope.RequestIDSnake, requestIDFromHeader(header))
 	code := rawJSONText(envelope.Code)
-	retryAfter, _ := retryAfterFromHeader(header, time.Now())
+	retryAfter, _ := retryAfterFromHeader(status, header, time.Now())
 	return &APIError{
 		HTTPStatus: status,
 		Code:       code,
@@ -495,7 +653,7 @@ func apiErrorFromHTTP(status int, header http.Header, body []byte) *APIError {
 }
 
 func apiErrorFromResponse(status int, response baseResponse, header http.Header) *APIError {
-	retryAfter, _ := retryAfterFromHeader(header, time.Now())
+	retryAfter, _ := retryAfterFromHeader(status, header, time.Now())
 	requestID := response.RequestID
 	if requestID == "" {
 		requestID = requestIDFromHeader(header)
@@ -557,7 +715,10 @@ func rawJSONText(raw json.RawMessage) string {
 	return strings.TrimSpace(string(raw))
 }
 
-func retryAfterFromHeader(header http.Header, now time.Time) (time.Duration, bool) {
+// retryAfterFromHeader returns how long the server asked the client to wait.
+// Porkbun sends X-RateLimit-Reset with every authenticated response, so outside
+// a 429 it only describes the current window and is no reason to wait.
+func retryAfterFromHeader(status int, header http.Header, now time.Time) (time.Duration, bool) {
 	if value := strings.TrimSpace(header.Get("Retry-After")); value != "" {
 		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
 			return durationFromSeconds(seconds)
@@ -570,13 +731,13 @@ func retryAfterFromHeader(header http.Header, now time.Time) (time.Duration, boo
 		}
 	}
 
-	if value := strings.TrimSpace(header.Get("X-RateLimit-Reset")); value != "" {
+	if value := strings.TrimSpace(header.Get("X-RateLimit-Reset")); value != "" && status == http.StatusTooManyRequests {
 		reset, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || reset < 0 {
 			return 0, false
 		}
-		// Rate-limit reset headers conventionally contain a Unix timestamp. Also
-		// accept small values as relative seconds for compatible proxies/mocks.
+		// Porkbun sends the seconds left in the window. Also accept the common
+		// convention of a Unix timestamp.
 		if reset < 1_000_000_000 {
 			return durationFromSeconds(reset)
 		}

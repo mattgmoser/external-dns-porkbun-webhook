@@ -21,16 +21,18 @@ updates:
     open-pull-requests-limit: 3
     allow:
       - dependency-type: "direct"
-      # golang.org/x/net and its siblings are indirect requirements here but
-      # are linked into the binary, and Dependabot skips indirect modules
-      # unless they are allowed by name.
+      # Most golang.org/x modules are indirect requirements here but are linked
+      # into the binary, and Dependabot skips indirect modules unless they are
+      # allowed by name.
       - dependency-name: "golang.org/x/*"
     groups:
       golang-x:
         patterns:
           - "golang.org/x/*"
 
-  # Keep the wrapper aligned with supported ExternalDNS chart releases. Only the
+  # Keep the wrapper aligned with supported ExternalDNS chart releases. CI rejects
+  # the update until EXTERNAL_DNS_CHART_VERSION and EXTERNAL_DNS_CHART_SHA256 in
+  # the Makefile name the reviewed archive. Only the
   # chart dependency is managed here: both image tags in values.yaml are set by
   # the release process (the controller is pinned by digest after its rendered
   # arguments are verified), and looking them up fails the whole job because
@@ -55,8 +57,8 @@ updates:
 
   # The golang builder carries the Go toolchain and the distroless base carries
   # the runtime's OS packages, so both need the same cadence as the modules,
-  # without the default cooldown. A golang bump must also move the go.mod
-  # toolchain line; scripts/verify-go-version.sh fails CI until it does.
+  # without the default cooldown. CI takes its Go release from the Dockerfile, so
+  # a golang bump is tested as it stands and needs no change to go.mod.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

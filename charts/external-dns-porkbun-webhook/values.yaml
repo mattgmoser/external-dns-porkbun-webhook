@@ -23,21 +23,30 @@ external-dns:
     pullPolicy: IfNotPresent
 
   # ExternalDNS 0.22.0 changed the default annotation prefix to
-  # external-dns.kubernetes.io/ with no fallback, and 0.24.0 keeps that default. Upgrading a release that
-  # still annotates with the alpha prefix would make those hostnames invisible
-  # to the controller, and under policy=sync the planner deletes the records it
-  # can no longer see. Keep the established prefix so this chart's upgrade is
-  # behaviour preserving; migrate annotations first, then set this to
-  # external-dns.kubernetes.io/ deliberately.
+  # external-dns.kubernetes.io/ with no fallback, and 0.24.0 keeps that default.
+  # Hostnames annotated with the old prefix would become invisible to the
+  # controller, and under policy=sync the planner deletes the records it can no
+  # longer see. Keep the established prefix so this chart's upgrade is behaviour
+  # preserving. To move to the new one, set it here together with
+  # extraArgs.enable-legacy-annotation-prefix: true, change the annotations, and
+  # only then remove that flag; any other order loses records.
   annotationPrefix: external-dns.alpha.kubernetes.io/
 
+  # You can leave this image block and the one above out of your own values file.
+  # The chart then supplies the versions it was released with on every upgrade.
   provider:
     name: webhook
     webhook:
       image:
         repository: ghcr.io/mattgmoser/external-dns-porkbun-webhook
-        tag: "0.8.0"
+        tag: "0.9.0"
         pullPolicy: IfNotPresent
+      # Helm replaces lists instead of merging them, so an override of env has to
+      # repeat every entry. Two more settings are available:
+      #   MAX_DELETES    most names one reconciliation may delete, "0" for no
+      #                  limit; worth setting before you choose policy: sync
+      #   APPLY_TIMEOUT  longest time for one batch of changes, "4m30s"; keep it
+      #                  25 seconds or more below the two timeouts in extraArgs
       env:
         - name: PORKBUN_API_KEY
           valueFrom:
@@ -65,6 +74,8 @@ external-dns:
           value: "info"
         - name: LOG_FORMAT
           value: "json"
+        # "true" logs every write and makes none. ExternalDNS's own --dry-run
+        # flag does not stop a webhook provider from writing.
         - name: DRY_RUN
           value: "false"
       resources:
@@ -125,9 +136,9 @@ external-dns:
   deploymentStrategy:
     type: Recreate
 
-  # Porkbun writes are serialized. These values form one five-minute total
-  # webhook deadline; stage unusually large migrations rather than making it
-  # unbounded.
+  # Porkbun writes are serialized. The two timeouts form one five-minute total
+  # webhook deadline. The webhook ends a longer batch itself after APPLY_TIMEOUT
+  # and finishes it over the next cycles.
   extraArgs:
     webhook-provider-url: http://127.0.0.1:8888
     webhook-provider-read-timeout: 30s
@@ -165,6 +176,7 @@ external-dns:
   serviceAccount:
     automountServiceAccountToken: false
   automountServiceAccountToken: false
+  # Repeat these entries when you add volumes of your own; Helm replaces lists.
   extraVolumes:
     - name: kube-api-access-external-dns
       projected:

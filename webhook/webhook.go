@@ -17,6 +17,7 @@
 package webhook
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,25 +43,59 @@ import (
 // MediaType is the content type external-dns expects.
 const MediaType = "application/external.dns.webhook+json;version=1"
 
-const maxRequestBodyBytes = 4 << 20
+const (
+	// maxChangesBytes bounds an ApplyChanges request. ExternalDNS sends every
+	// name it wants, however few records the zone has room for, so one Ingress
+	// with thousands of hosts makes a large one. 8 MiB hold about 22,000 new
+	// hosts and took 75 MiB of the 96 MiB the chart allows the container. 12 MiB
+	// got it killed.
+	maxChangesBytes = 8 << 20
+	// maxEndpointsBytes bounds an AdjustEndpoints request, which lists every
+	// endpoint in the cluster whatever its zone, and the answer to it. It is the
+	// longest answer that ExternalDNS accepts by default.
+	maxEndpointsBytes = 32 << 20
+	// maxOwnEndpointsBytes bounds the part of it that is kept, the endpoints in
+	// the provider's scope. 4 MiB hold more than ten times as many hosts as a
+	// Porkbun zone has room for, which is 2,500 records.
+	maxOwnEndpointsBytes = 4 << 20
+
+	// shutdownTimeout bounds the whole shutdown. It covers the 20 seconds a
+	// provider may need to finish a DNS name. Kubernetes kills the container 30
+	// seconds after asking it to stop, unless the Pod says otherwise.
+	shutdownTimeout = 25 * time.Second
+)
 
 // Provider is the contract this webhook serves. The provider package's *Provider
 // implements it.
 type Provider interface {
 	Records(ctx context.Context) ([]*endpoint.Endpoint, error)
+	// ApplyChanges starts no further DNS name once ctx has ended. It still
+	// finishes the one it is working on, within about 20 seconds.
 	ApplyChanges(ctx context.Context, changes *plan.Changes) error
 	AdjustEndpoints([]*endpoint.Endpoint) ([]*endpoint.Endpoint, error)
 	GetDomainFilter() *endpoint.DomainFilter
+	// Manages reports whether a DNS name is in the provider's scope. It must
+	// accept every name that GetDomainFilter matches, in any spelling. The server
+	// leaves the others out of AdjustEndpoints, and for a name that only the
+	// filter matches, ExternalDNS would then plan to delete the live record.
+	Manages(name string) bool
+	// Ready returns nil when the zone can be read, and an error matching
+	// provider.ErrBusy when a write in progress prevents the check.
+	Ready(ctx context.Context) error
 }
 
 // Config is the webhook server config.
 type Config struct {
-	Provider      Provider
-	Addr          string // "127.0.0.1:8888" (safe sidecar default)
-	OpsAddr       string // ":8080" (healthz, readyz, metrics)
-	ReadTimeout   time.Duration
-	WriteTimeout  time.Duration // zero disables the deadline; request cancellation still propagates
-	IdleTimeout   time.Duration
+	Provider     Provider
+	Addr         string // "127.0.0.1:8888" (safe sidecar default)
+	OpsAddr      string // ":8080" (healthz, readyz, metrics)
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration // zero disables the deadline; request cancellation still propagates
+	IdleTimeout  time.Duration
+	// ApplyTimeout ends a write batch that runs long. It must be shorter than
+	// ExternalDNS's own deadline: ExternalDNS exits when that expires, but
+	// retries after the 504 it gets here. Zero means no limit.
+	ApplyTimeout  time.Duration
 	Metrics       *Metrics // optional; created internally if nil
 	OnReadyChange func(bool)
 }
@@ -69,8 +106,12 @@ type Server struct {
 	apiServer *http.Server
 	opsServer *http.Server
 	ready     atomic.Bool
+	applied   atomic.Bool // changes arrived since the last successful AdjustEndpoints
 	wg        sync.WaitGroup
 	metrics   *Metrics
+
+	requests       context.Context // parent of every webhook request
+	cancelRequests context.CancelFunc
 }
 
 // New constructs a server.
@@ -94,6 +135,7 @@ func New(cfg Config) *Server {
 		cfg.Metrics = NewMetrics()
 	}
 	s := &Server{cfg: cfg, metrics: cfg.Metrics}
+	s.requests, s.cancelRequests = context.WithCancel(context.Background())
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("/", s.withMetrics("root", s.handleRoot))
@@ -102,6 +144,7 @@ func New(cfg Config) *Server {
 	s.apiServer = &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           apiMux,
+		BaseContext:       func(net.Listener) context.Context { return s.requests },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.ReadTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
@@ -134,7 +177,9 @@ func New(cfg Config) *Server {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+		// Unlike the loopback listener, any Pod can reach this one. Small limits
+		// keep unfinished requests from using up the container's memory.
+		MaxHeaderBytes: 4 << 10,
 	}
 	return s
 }
@@ -145,7 +190,7 @@ func (s *Server) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	s.wg.Add(2)
+	s.wg.Add(3)
 	errCh := make(chan error, 2)
 
 	go func() {
@@ -163,7 +208,10 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
-	go s.checkReadiness(runCtx)
+	go func() {
+		defer s.wg.Done()
+		s.checkReadiness(runCtx)
+	}()
 
 	var runErr error
 	select {
@@ -178,22 +226,7 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) checkReadiness(ctx context.Context) {
 	t := time.NewTicker(15 * time.Second)
 	defer t.Stop()
-	first := true
-	check := func() {
-		ctx2, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_, err := s.cfg.Provider.Records(ctx2)
-		now := err == nil
-		old := s.ready.Swap(now)
-		if first || old != now {
-			log.WithField("ready", now).WithError(err).Info("readiness changed")
-			if s.cfg.OnReadyChange != nil {
-				s.cfg.OnReadyChange(now)
-			}
-		}
-		s.metrics.SetReady(now)
-		first = false
-	}
+	check := s.readinessCheck(ctx)
 	check() // initial
 	for {
 		select {
@@ -205,13 +238,48 @@ func (s *Server) checkReadiness(ctx context.Context) {
 	}
 }
 
+// readinessCheck returns a function that runs one readiness check and reports
+// the first result and every change after it.
+func (s *Server) readinessCheck(ctx context.Context) func() {
+	first := true
+	return func() {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		err := s.cfg.Provider.Ready(ctx)
+		if errors.Is(err, providerimpl.ErrBusy) {
+			// Keep the last known state until a check can actually run.
+			return
+		}
+		now := err == nil
+		old := s.ready.Swap(now)
+		if first || old != now {
+			if now {
+				log.WithField("ready", now).Info("readiness changed")
+			} else {
+				log.WithField("ready", now).WithError(err).Warn("readiness changed")
+			}
+			if s.cfg.OnReadyChange != nil {
+				s.cfg.OnReadyChange(now)
+			}
+		}
+		s.metrics.SetReady(now)
+		first = false
+	}
+}
+
+// shutdown cancels the requests in progress, stops accepting new ones and waits
+// for the handlers. A running write needs no time of its own before that: the
+// provider still finishes the DNS name it is working on.
 func (s *Server) shutdown() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	apiErr := s.apiServer.Shutdown(ctx)
-	opsErr := s.opsServer.Shutdown(ctx)
+	s.cancelRequests()
+
+	opsErr := make(chan error, 1)
+	go func() { opsErr <- s.opsServer.Shutdown(ctx) }()
+	err := errors.Join(s.apiServer.Shutdown(ctx), <-opsErr)
 	s.wg.Wait()
-	return errors.Join(apiErr, opsErr)
+	return err
 }
 
 // ----- handlers -----
@@ -260,17 +328,33 @@ func (s *Server) getRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyChanges(w http.ResponseWriter, r *http.Request) {
+	s.applied.Store(true) // even if the request is refused: there was something to change
 	if !hasWebhookContentType(r) {
+		s.metrics.applyErrors.Add(1)
 		http.Error(w, "expected webhook media type", http.StatusUnsupportedMediaType)
 		return
 	}
-	var changes plan.Changes
-	if err := decodeRequestBody(w, r, &changes); err != nil {
+	changes, err := decodeChanges(http.MaxBytesReader(w, r.Body, maxChangesBytes))
+	if err != nil {
+		s.metrics.applyErrors.Add(1)
 		writeDecodeError(w, err)
 		return
 	}
 	s.metrics.ObserveChanges(len(changes.Create), len(changes.UpdateNew), len(changes.Delete))
-	if err := s.cfg.Provider.ApplyChanges(r.Context(), &changes); err != nil {
+	ctx := r.Context()
+	if s.cfg.ApplyTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.ApplyTimeout)
+		defer cancel()
+	}
+	err = s.cfg.Provider.ApplyChanges(ctx, changes)
+	var heldErr *providerimpl.HeldError
+	if errors.As(err, &heldErr) {
+		s.metrics.SetHeldNames(len(heldErr.Names))
+	} else if err == nil {
+		s.metrics.SetHeldNames(0)
+	}
+	if err != nil {
 		log.WithError(err).Error("ApplyChanges failed")
 		s.metrics.applyErrors.Add(1)
 		writeProviderError(w, err)
@@ -288,18 +372,40 @@ func (s *Server) handleAdjust(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected webhook media type", http.StatusUnsupportedMediaType)
 		return
 	}
-	var eps []*endpoint.Endpoint
-	if err := decodeRequestBody(w, r, &eps); err != nil {
+	eps, err := decodeEndpoints(http.MaxBytesReader(w, r.Body, maxEndpointsBytes), s.cfg.Provider.Manages)
+	if err != nil {
 		writeDecodeError(w, err)
 		return
 	}
 	out, err := s.cfg.Provider.AdjustEndpoints(eps)
+	var size byteCounter
+	if err == nil {
+		err = encodeEndpoints(&size, out)
+	}
 	if err != nil {
+		log.WithError(err).Error("AdjustEndpoints failed")
 		writeProviderError(w, err)
 		return
 	}
+	// Adjusting makes endpoints longer, and ExternalDNS exits when an answer is
+	// longer than it accepts. It retries after this status.
+	if size > maxEndpointsBytes {
+		log.WithFields(log.Fields{"bytes": size, "limit": maxEndpointsBytes}).
+			Error("the adjusted endpoints are more than ExternalDNS accepts; no DNS name can change until the cluster has fewer")
+		http.Error(w, "response body too large", http.StatusInsufficientStorage)
+		return
+	}
+	// ExternalDNS calls this once per reconciliation, and calls ApplyChanges
+	// afterwards only if there is something to change. So if the previous one
+	// ended without ApplyChanges, no name is held any more, for example because
+	// the offending Ingress was deleted. A failure above ends a reconciliation
+	// too, and says nothing about names.
+	if !s.applied.Swap(false) {
+		s.metrics.SetHeldNames(0)
+	}
 	w.Header().Set("Content-Type", MediaType)
-	if err := json.NewEncoder(w).Encode(out); err != nil {
+	w.Header().Set("Content-Length", strconv.FormatInt(int64(size), 10))
+	if err := encodeEndpoints(w, out); err != nil {
 		log.WithError(err).Warn("encode adjustendpoints")
 	}
 }
@@ -309,25 +415,167 @@ func hasWebhookContentType(r *http.Request) bool {
 	return err == nil && mediaType == "application/external.dns.webhook+json" && params["version"] == "1"
 }
 
-func decodeRequestBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
-		return err
+// decodeChanges reads a plan.Changes one endpoint at a time. Decoding it as a
+// whole would first hold all of its text in memory as well.
+func decodeChanges(body io.Reader) (*plan.Changes, error) {
+	dec := json.NewDecoder(body)
+	start, err := dec.Token()
+	if err != nil {
+		return nil, err
 	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return fmt.Errorf("body must contain one JSON value")
+	changes := &plan.Changes{}
+	if start == nil { // null, no changes in Go
+		return changes, expectEnd(dec)
+	}
+	if start != json.Delim('{') {
+		return nil, fmt.Errorf("expected an object with lists of changes, got %v", start)
+	}
+	// The keys of plan.Changes, in lower case because encoding/json ignores case.
+	lists := map[string]*[]*endpoint.Endpoint{
+		"create":    &changes.Create,
+		"updateold": &changes.UpdateOld,
+		"updatenew": &changes.UpdateNew,
+		"delete":    &changes.Delete,
+	}
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return nil, err
 		}
-		return fmt.Errorf("trailing data: %w", err)
+		key := strings.ToLower(fmt.Sprint(token)) // always a string here
+		list, known := lists[key]
+		switch {
+		case !known:
+			err = dec.Decode(new(json.RawMessage)) // skip it, as encoding/json does
+		case list == nil:
+			err = fmt.Errorf("%q appears twice", token)
+		default:
+			err = decodeList(dec, func(ep *endpoint.Endpoint) { *list = append(*list, ep) })
+			lists[key] = nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	return changes, expectEnd(dec)
 }
 
+// decodeEndpoints leaves out the endpoints outside the provider's scope.
+// ExternalDNS sends those of every zone, because it applies domain filters
+// afterwards. A single Ingress can list tens of thousands of names, and keeping
+// them all would let anyone who can create one push this container over its
+// memory limit. ExternalDNS does not need them back: its planner drops every
+// name that the provider's domain filter does not match. Only its report on
+// DNSEndpoint objects still counts them, which in v0.24.0 is a debug message.
+func decodeEndpoints(body io.Reader, manages func(string) bool) ([]*endpoint.Endpoint, error) {
+	dec := json.NewDecoder(body)
+	var eps []*endpoint.Endpoint
+	var read, own int64
+	err := decodeList(dec, func(ep *endpoint.Endpoint) {
+		size := dec.InputOffset() - read
+		read += size
+		if ep != nil && !manages(ep.DNSName) {
+			return
+		}
+		if own += size; own <= maxOwnEndpointsBytes {
+			eps = append(eps, ep)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if own > maxOwnEndpointsBytes {
+		// Leaving some out would make ExternalDNS delete their records.
+		return nil, fmt.Errorf("%d bytes of endpoints in this zone: %w", own, &http.MaxBytesError{Limit: maxOwnEndpointsBytes})
+	}
+	return eps, expectEnd(dec)
+}
+
+// decodeList passes on the endpoints of a list as it reads them.
+func decodeList(dec *json.Decoder, add func(*endpoint.Endpoint)) error {
+	start, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if start == nil { // null, an empty list in Go
+		return nil
+	}
+	if start != json.Delim('[') {
+		return fmt.Errorf("expected a list of endpoints, got %v", start)
+	}
+	for dec.More() {
+		var ep *endpoint.Endpoint
+		if err := dec.Decode(&ep); err != nil {
+			return err
+		}
+		add(ep)
+	}
+	_, err = dec.Token() // the closing bracket
+	return err
+}
+
+// encodeEndpoints writes the list without building all of it in memory first.
+func encodeEndpoints(w io.Writer, eps []*endpoint.Endpoint) error {
+	buf := bufio.NewWriter(w)
+	enc := json.NewEncoder(buf)
+	separator := byte('[')
+	for _, ep := range eps {
+		if err := buf.WriteByte(separator); err != nil {
+			return err
+		}
+		if err := enc.Encode(ep); err != nil {
+			return err
+		}
+		separator = ','
+	}
+	end := "]\n"
+	if len(eps) == 0 {
+		end = "[]\n"
+	}
+	if _, err := buf.WriteString(end); err != nil {
+		return err
+	}
+	return buf.Flush()
+}
+
+// byteCounter counts what is written to it.
+type byteCounter int64
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
+}
+
+func expectEnd(dec *json.Decoder) error {
+	_, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("body must contain one JSON value")
+	}
+	return fmt.Errorf("trailing data: %w", err)
+}
+
+// writeDecodeError answers a request that could not be read. A malformed one is
+// a protocol error, and 400 makes ExternalDNS stop. One that is too large
+// depends on what the cluster contains right now, so it gets a status that
+// ExternalDNS retries. So does one that did not arrive in time: it is decoded
+// while it arrives, and a busy node can be slow at that.
 func writeDecodeError(w http.ResponseWriter, err error) {
+	// ExternalDNS logs only the status code of a refused request.
+	log.WithError(err).Error("cannot read the request from ExternalDNS")
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		http.Error(w, "request body too large", http.StatusInsufficientStorage)
+		return
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) {
+		http.Error(w, "request body not received", http.StatusServiceUnavailable)
 		return
 	}
 	http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
@@ -339,27 +587,43 @@ func writeProviderError(w http.ResponseWriter, err error) {
 	// Validation failures describe only the request ExternalDNS supplied and
 	// are useful to operators. Backend errors stay in logs so a legacy exposed
 	// deployment does not disclose Porkbun response details to arbitrary Pods.
+	var heldErr *providerimpl.HeldError
 	var validationErr *providerimpl.ValidationError
-	if errors.As(err, &validationErr) {
+	switch {
+	case errors.As(err, &heldErr):
+		message = fmt.Sprintf("%d name(s) not applied; the webhook log has the reasons", len(heldErr.Names))
+	case errors.As(err, &validationErr):
 		message = validationErr.Error()
 	}
 	http.Error(w, message, status)
 }
 
+// providerErrorStatus picks the status for a provider error. ExternalDNS retries
+// after 500 to 510 and exits on anything else, so a 4xx is only right for a
+// request that can never succeed however often it is repeated.
 func providerErrorStatus(err error) int {
-	var validationErr *providerimpl.ValidationError
-	if errors.As(err, &validationErr) {
-		return http.StatusBadRequest
-	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout
 	}
 
 	var apiErr *porkbun.APIError
-	if errors.As(err, &apiErr) {
-		if apiErr.Retryable || apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.HTTPStatus >= http.StatusInternalServerError {
-			return http.StatusServiceUnavailable
-		}
+	fromAPI := errors.As(err, &apiErr)
+	if fromAPI && (apiErr.Retryable || apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.HTTPStatus >= http.StatusInternalServerError) {
+		return http.StatusServiceUnavailable
+	}
+
+	// Some names were held and the rest were applied. This has to come before
+	// the validation check: an invalid endpoint is one reason to hold a name,
+	// and answering 400 for it would stop DNS sync for every other name.
+	var heldErr *providerimpl.HeldError
+	if errors.As(err, &heldErr) {
+		return http.StatusInternalServerError
+	}
+	var validationErr *providerimpl.ValidationError
+	if errors.As(err, &validationErr) {
+		return http.StatusBadRequest
+	}
+	if fromAPI {
 		// A permanent Porkbun rejection is a failure of the webhook's upstream,
 		// not of ExternalDNS's authentication to this sidecar.
 		return http.StatusBadGateway
