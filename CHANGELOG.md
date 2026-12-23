@@ -23,7 +23,6 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 - When Porkbun was slow to finish a create, the webhook gave up, removed the ownership record, and the record then appeared without an owner. ExternalDNS never updated or deleted it. The ownership record is now kept, and the name left alone, until the outcome is clear.
 - A Pod that stopped in the middle of a deletion could leave an ownership record behind. If someone later created that name by hand, ExternalDNS took it for its own and `policy: sync` deleted it. The webhook now finishes the name it is working on before it exits.
 - Before writing, the webhook now compares the zone with what it last told ExternalDNS. If another controller has claimed a name since, or if someone has added or changed a record there, the name is left for the next cycle instead of being deleted or adopted.
-- If another cluster had left an ownership record behind, ExternalDNS created its own record at that name without one, and never updated or deleted it. Unless the names are too similar to tell, such a name is now held, and the log says which `TXT` record to delete.
 - A name with two ownership values of the same owner lost only one of them when it was deleted. The other claimed whatever was added there later.
 - An ordinary TXT value that shared a name with an ownership record and sorted before it hid the owner from ExternalDNS. That still happens with encrypted ownership records, which look like any other text.
 - A first sync that did not fit into ExternalDNS's deadline, from about 270 hostnames with this chart, never published any: all ownership records were written first, removed in the next cycle, and written again. Each name is now finished before the next one starts.
@@ -61,7 +60,7 @@ One bad record can no longer stop DNS updates for everything else, and a change 
 
 - **The described move to the annotation prefix `external-dns.kubernetes.io/` deleted records under `policy: sync`.** The README now uses `enable-legacy-annotation-prefix`, which does not.
 - The quickstart uses a values file with only your own settings, so that upgrades bring new images. It also covers Porkbun's DNS-only key permission and its parking records.
-- New sections on alerts, on undoing a bad sync with Porkbun's restore points, on clusters shared by several teams, and on verifying images and charts.
+- New sections on alerts, on undoing a bad sync with Porkbun's restore points, on moving to another cluster, on clusters shared by several teams, and on verifying images and charts.
 - Correct the claim that every supported record type can be managed with the TXT registry: `CAA`, `SSHFP`, `HTTPS` and `SVCB` are create-only with it.
 
 ### Build and release tooling
