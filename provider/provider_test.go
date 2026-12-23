@@ -58,10 +58,14 @@ func (f *fakePorkbun) fail(w http.ResponseWriter, action string) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ERROR", "message": "forced " + action + " failure"})
 }
 
-// refused applies two documented Porkbun rules to a record about to be written:
-// RECORD_CONFLICT, because a CNAME cannot share its name with any other record,
-// and DUPLICATE_RECORD for an exact copy. The caller must hold f.mu.
+// refused applies Porkbun's rules to a record about to be written. Two are
+// documented: RECORD_CONFLICT, because a CNAME cannot share its name with any
+// other record, and DUPLICATE_RECORD for an exact copy. The third is not: an
+// ALIAS cannot share its name with an address or another ALIAS. Porkbun answered
+// "Edit error: An A, AAAA, or CNAME record with that host already exists" on
+// 2026-12-23. The caller must hold f.mu.
 func (f *fakePorkbun) refused(w http.ResponseWriter, rec porkbun.Record) bool {
+	besideAlias := map[string]bool{"A": true, "AAAA": true, "ALIAS": true}
 	code := ""
 	for id, other := range f.records {
 		if id == rec.ID || other.Name != rec.Name {
@@ -73,6 +77,9 @@ func (f *fakePorkbun) refused(w http.ResponseWriter, rec porkbun.Record) bool {
 		}
 		if other.Type == "CNAME" || rec.Type == "CNAME" {
 			code = "RECORD_CONFLICT"
+		}
+		if rec.Type == "ALIAS" && besideAlias[other.Type] || other.Type == "ALIAS" && besideAlias[rec.Type] {
+			code = "EDIT_ERROR_AN_A_AAAA_OR_CNAME_RECORD_WITH_THAT_HOST_ALREADY_EXISTS"
 		}
 	}
 	if code == "" {

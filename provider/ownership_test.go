@@ -768,20 +768,27 @@ func TestChangeToCNAMEKeepsAnAnswer(t *testing.T) {
 		assertContents(t, fake, app, "A 192.0.2.1")
 		assertFakeRecordTypes(t, fake, map[string]int{"A": 1, "TXT": 1})
 	})
-	t.Run("an ALIAS at the apex shares the name", func(t *testing.T) {
+	t.Run("an ALIAS at the apex replaces the addresses beside other records", func(t *testing.T) {
 		fake, _, reg := isolated(t)
-		if err := reconcile(t, reg, endpoint.NewEndpoint("example.com", endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2")); err != nil {
+		if err := reconcile(t, reg, endpoint.NewEndpoint("example.com", endpoint.RecordTypeA, "192.0.2.1", "192.0.2.2"), address("example.com", "2001:db8::1")); err != nil {
 			t.Fatal(err)
 		}
+		fake.seed(
+			porkbun.Record{Name: "example.com", Type: "MX", Content: "mail.example.net", Prio: "10", TTL: "600"},
+			porkbun.Record{Name: "example.com", Type: "TXT", Content: "v=spf1 -all", TTL: "600"})
 		fake.failEditContent.Store("lb.example.net")
 		apex := endpoint.NewEndpoint("example.com", endpoint.RecordTypeCNAME, "lb.example.net")
 		assertHeld(t, reconcile(t, reg, apex), "example.com")
-		assertContents(t, fake, "example.com", "A 192.0.2.1", "A 192.0.2.2")
+		assertContents(t, fake, "example.com", "A 192.0.2.2", "MX mail.example.net", "TXT v=spf1 -all")
 		fake.failEditContent.Store("")
 		if err := reconcile(t, reg, apex); err != nil {
 			t.Fatal(err)
 		}
-		assertContents(t, fake, "example.com", "ALIAS lb.example.net")
+		assertContents(t, fake, "example.com", "ALIAS lb.example.net", "MX mail.example.net", "TXT v=spf1 -all")
+		writes := len(fake.writes)
+		if err := reconcile(t, reg, apex); err != nil || len(fake.writes) != writes {
+			t.Errorf("did not converge: err = %v, writes = %v", err, fake.writes[writes:])
+		}
 	})
 }
 
