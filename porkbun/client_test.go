@@ -514,10 +514,13 @@ func TestContendedRateWaitIsContextCancellable(t *testing.T) {
 	cancel()
 	_ = fallback.Stop()
 	cancelBlocker()
-	<-blockerDone
+	blockerErr := <-blockerDone
 
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waitRate() error = %v, want context deadline exceeded", err)
+	}
+	if !errors.Is(blockerErr, context.Canceled) {
+		t.Errorf("blocking waitRate() error = %v, want context canceled", blockerErr)
 	}
 	if elapsed > 150*time.Millisecond {
 		t.Errorf("contended cancellation took %v", elapsed)
