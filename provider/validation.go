@@ -68,12 +68,10 @@ func canonicalDomainFilter(raw string) (string, error) {
 	name := canonicalDNSName(strings.TrimPrefix(raw, "."))
 	if !isASCII(name) {
 		// ExternalDNS's DomainFilter turns punycode into Unicode, so a filter for
-		// an internationalized zone arrives here in a form that no record has.
-		ascii, err := punycode.ToASCII(name)
-		if err != nil {
-			return "", fmt.Errorf("convert to punycode: %w", err)
-		}
-		name = ascii
+		// an internationalized zone arrives here in a form that no record has. The
+		// conversion objects to some names that DNS allows, such as ab--cd; the
+		// check below decides.
+		name = convertName(punycode, name)
 	}
 	if err := validateDNSName(name, false); err != nil {
 		return "", err

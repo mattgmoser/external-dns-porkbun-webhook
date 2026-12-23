@@ -27,6 +27,9 @@ not recognise.
     {{- fail (printf "external-dns.provider.webhook.env sets %s more than once" $entry.name) -}}
   {{- end -}}
   {{- $_ := set $present $entry.name true -}}
+  {{- if and (hasKey $entry "value") (not (has (kindOf $entry.value) (list "string" "invalid"))) -}}
+    {{- fail (printf "external-dns.provider.webhook.env %s must be a string, got %s; put the value in quotes, or Kubernetes refuses the Deployment" $entry.name (kindOf $entry.value)) -}}
+  {{- end -}}
   {{- if not (hasKey $entry "valueFrom") -}}
     {{- $_ := set $literal $entry.name (index $entry "value" | default "" | toString) -}}
   {{- end -}}
@@ -146,7 +149,7 @@ none for an empty one.
     {{- $dryRun = append $dryRun $value -}}
   {{- else if eq $name "EXTERNAL_DNS_TXT_CACHE_INTERVAL" -}}
     {{- $cacheInterval = append $cacheInterval $value -}}
-  {{- else if has $name (list "KUBECONFIG" "EXTERNAL_DNS_KUBECONFIG") -}}
+  {{- else if and $value (has $name (list "KUBECONFIG" "EXTERNAL_DNS_KUBECONFIG")) -}}
     {{- $kubeconfig = true -}}
   {{- end -}}
 {{- end -}}

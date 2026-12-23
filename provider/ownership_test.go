@@ -503,6 +503,44 @@ func TestPlanWithoutAReadIsCheckedAgainstTheOwnershipRecord(t *testing.T) {
 	assertContents(t, fake, app, "A 192.0.2.1")
 }
 
+// An outage can begin right after a refusal, while its ownership record is being
+// removed. The next names would only add to the mess.
+func TestOutageWhileSettlingStopsTheBatch(t *testing.T) {
+	fake, _, reg := isolated(t)
+	fake.failCreateType.Store("A")
+	var writes []string
+	fake.interceptWrite = func() int {
+		writes = append(writes, "")
+		if len(writes) > 2 {
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+	changes := planCycle(t, reg, address("a.example.com", "192.0.2.1"), address("b.example.com", "192.0.2.1"))
+	if err := reg.ApplyChanges(context.Background(), changes); err == nil || rejectsOneName(err) {
+		t.Errorf("error = %v, want one that stops the batch", err)
+	}
+	if len(writes) != 3 {
+		t.Errorf("%d writes, want one name's ownership record, its address and one try to clean up", len(writes))
+	}
+}
+
+func TestRefusedCleanupCostsNoExtraRead(t *testing.T) {
+	fake, _, reg := isolated(t, func(cfg *Config) { cfg.CacheTTL = time.Hour })
+	if err := reconcile(t, reg, address(app, "192.0.2.1")); err != nil {
+		t.Fatal(err)
+	}
+	fake.failDeleteType.Store("TXT")
+	assertHeld(t, reconcile(t, reg), app)
+	before := fake.calls.Load()
+	if _, err := reg.Records(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.calls.Load() - before; got != 2 {
+		t.Errorf("%d requests, want one read and one refused delete", got)
+	}
+}
+
 // Porkbun may carry out a delete and never say so. The ownership record has to
 // go as well, before the process ends and forgets about it.
 func TestUnansweredDeleteTakesItsOwnershipRecordAlong(t *testing.T) {
@@ -526,35 +564,51 @@ func TestUnansweredDeleteTakesItsOwnershipRecordAlong(t *testing.T) {
 }
 
 // ExternalDNS leaves out ownership records that exist already. The remaining one
-// must still be matched to its own record type, or a failed AAAA record would
-// leave its ownership record behind, protected by the A record.
+// must still be matched to its own record type, whatever prefix or suffix is in
+// use. Hostnames that look like a record type must not confuse it.
 func TestLoneOwnershipRecordIsMatchedToItsType(t *testing.T) {
-	const ipv4, ipv6 = "192.0.2.1", "2001:db8::1"
-	for _, prefix := range []string{"external-dns-%{record_type}.", "%{record_type}-txt-", "aaa-%{record_type}.", "a.", ""} {
-		for _, tt := range []struct{ missing, refused, kept string }{
-			{"AAAA", "AAAA", ipv4},
-			{"A", "A", ipv6},
-		} {
-			t.Run(prefix+tt.missing, func(t *testing.T) {
-				fake := newFakePorkbun()
-				reg := newTXTRegistry(t, upstreamProviderAdapter{provider: newTestProvider(t, fake)},
-					func(cfg *externaldns.Config) { cfg.TXTPrefix = prefix })
-				names := mapper.NewAffixNameMapper(prefix, "", "")
-				exists, missing := "A", tt.missing
-				if missing == "A" {
-					exists = "AAAA"
+	hosts := []string{app, "a.example.com", "aaaa.example.com", "example.com"}
+	for _, affix := range []struct{ prefix, suffix string }{
+		{prefix: "external-dns-%{record_type}."}, {prefix: "%{record_type}-txt-"}, {prefix: "aaa-%{record_type}."}, {prefix: "a."}, {},
+		{suffix: "-%{record_type}-dns"}, {suffix: "-dns"},
+	} {
+		names := mapper.NewAffixNameMapper(affix.prefix, affix.suffix, "")
+		for _, host := range hosts {
+			for _, lone := range []string{"A", "AAAA"} {
+				// The zone has every ownership record there can be, except this one.
+				var zone []porkbun.Record
+				for _, name := range hosts {
+					for _, recordType := range []string{"A", "AAAA"} {
+						if owner := names.ToTXTName(name, recordType); owner != names.ToTXTName(host, lone) {
+							zone = append(zone, porkbun.Record{ID: owner, Name: owner, Type: "TXT", Content: ownedBy(isolationOwner)})
+						}
+					}
 				}
-				fake.seed(porkbun.Record{Name: names.ToTXTName(app, exists), Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"})
-				fake.failCreateType.Store(tt.refused)
-				assertHeld(t, reconcile(t, reg, address(app, ipv4), address(app, ipv6)), app)
-				if got := fake.contents(names.ToTXTName(app, missing)); len(got) != 0 {
-					t.Errorf("the refused %s record left its ownership record behind: %v", missing, got)
+				ownership := endpoint.NewEndpoint(names.ToTXTName(host, lone), endpoint.RecordTypeTXT, ownedBy(isolationOwner))
+				ownership.Labels[endpoint.OwnedRecordLabelKey] = host
+				idx := indexRecords(zone)
+				got := idx.protectedSet(ownership, []*endpoint.Endpoint{address(host, "192.0.2.1"), address(host, "2001:db8::1"), ownership})
+				if want := (recordSet{host, lone}); got != want {
+					t.Errorf("prefix %q, suffix %q: %s protects %v, want %v", affix.prefix, affix.suffix, ownership.DNSName, got, want)
 				}
-				if got := fake.contents(names.ToTXTName(app, exists)); len(got) != 1 {
-					t.Errorf("ownership of the %s record = %v, want it kept", exists, got)
-				}
-			})
+			}
 		}
+	}
+}
+
+// If only one of two record types is refused, its ownership record has to go and
+// the other one has to stay, also when ExternalDNS sent only one of the two.
+func TestRefusedRecordTypeTakesItsOwnershipRecordAlong(t *testing.T) {
+	for exists, missing := range map[string]string{"A": "AAAA", "AAAA": "A"} {
+		t.Run(missing, func(t *testing.T) {
+			fake, _, reg := isolated(t)
+			owner := func(recordType string) string { return "external-dns-" + strings.ToLower(recordType) + "." + app }
+			fake.seed(porkbun.Record{Name: owner(exists), Type: "TXT", Content: ownedBy(isolationOwner), TTL: "600"})
+			fake.failCreateType.Store(missing)
+			assertHeld(t, reconcile(t, reg, address(app, "192.0.2.1"), address(app, "2001:db8::1")), app)
+			assertContents(t, fake, owner(missing))
+			assertContents(t, fake, owner(exists), "TXT "+ownedBy(isolationOwner))
+		})
 	}
 }
 

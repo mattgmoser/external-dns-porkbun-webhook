@@ -328,6 +328,14 @@ external-dns:
     - name: ca
       mountPath: /etc/ssl/certs/extra.pem
 YAML
+# Kubernetes accepts only strings here, and its own message names no variable.
+for value in true 10; do
+  rejects 'DRY_RUN must be a string' --set-json "$dry_run=$value" < "$none"
+done
+# An empty path is no kubeconfig.
+rejects 'no Kubernetes API token' --set-json 'external-dns.extraVolumes=[]' --set-json 'external-dns.env=[{"name":"KUBECONFIG","value":""}]' < "$none"
+accepts --set-json 'external-dns.extraVolumes=[]' --set-json 'external-dns.extraVolumeMounts=[]' \
+  --set-json 'external-dns.env=[{"name":"KUBECONFIG","value":"/etc/kube/config"}]' < "$none"
 # The mount alone is not enough: without its volume the Pod is not valid.
 for value in '[]' '[{"name":"ca","configMap":{"name":"ca"}}]'; do
   rejects 'no Kubernetes API token' --set-json "external-dns.extraVolumes=$value" < "$none"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -132,8 +133,10 @@ func (p *Provider) resolve(ctx context.Context, zone *index, names ...string) er
 			if !c.void || len(zone.ownershipIDs(c.ownership)) == 0 {
 				continue
 			}
-			p.cache.invalidate()
 			err := p.deleteOwnership(ctx, c.ownership, zone)
+			if err == nil || unclear(err) {
+				p.cache.invalidate()
+			}
 			if err == nil {
 				continue
 			}
@@ -366,44 +369,77 @@ func (i *index) protectedSet(ownership *endpoint.Endpoint, eps []*endpoint.Endpo
 	for _, ep := range primaries {
 		types[ep.RecordType] = struct{}{}
 	}
-	siblings := map[string]bool{}
-	for _, ep := range all {
-		siblings[ep.DNSName] = true
+	known := func(name string) bool {
+		return i.has(recordSet{name, endpoint.RecordTypeTXT}) ||
+			slices.ContainsFunc(all, func(ep *endpoint.Endpoint) bool { return ep.DNSName == name })
 	}
-	var matches []string
-	for candidate := range types {
-		if i.namedAfter(ownership.DNSName, candidate, types, siblings) {
-			matches = append(matches, candidate)
+	name := ownership.DNSName
+	for _, places := range [][][2]int{typeBesideLabel(name, set.name, types), typeInAffix(name, set.name, types)} {
+		matches := map[string]struct{}{}
+		for _, place := range places {
+			found := strings.ToUpper(name[place[0]:place[1]])
+			complete := true
+			for other := range types {
+				complete = complete && (other == found || known(name[:place[0]]+strings.ToLower(other)+name[place[1]:]))
+			}
+			if complete {
+				matches[found] = struct{}{}
+			}
 		}
-	}
-	if len(matches) == 1 {
-		set.recType = matches[0]
+		if len(matches) > 0 {
+			if len(matches) == 1 {
+				set.recType = sortedMapKeys(matches)[0]
+			}
+			return set
+		}
 	}
 	return set
 }
 
-// namedAfter reports whether an ownership record's name contains recType in a
-// place where every other type gives the name of another ownership record, one
-// of siblings or one in the zone.
-func (i *index) namedAfter(name, recType string, types map[string]struct{}, siblings map[string]bool) bool {
-	part := strings.ToLower(recType)
-	for at := 0; at+len(part) <= len(name); at++ {
-		if name[at:at+len(part)] != part {
-			continue
+// typeBesideLabel finds a record type where ExternalDNS writes it unless told
+// otherwise: directly before the first label of the protected name, as in
+// prefix-aaaa-www.example.com or aaaa-www-suffix.example.com. That label may look
+// like a type itself, so this place counts before any other.
+func typeBesideLabel(name, protected string, types map[string]struct{}) [][2]int {
+	first, _, _ := strings.Cut(protected, ".")
+	head := strings.TrimSuffix(name, strings.TrimPrefix(protected, first))
+	var places [][2]int
+	for recType := range types {
+		joined := strings.ToLower(recType) + "-" + first
+		if after, ok := strings.CutPrefix(head, joined); ok && (after == "" || !isAlphanumeric(after[0])) {
+			places = append(places, [2]int{0, len(recType)})
 		}
-		complete := true
-		for other := range types {
-			sibling := name[:at] + strings.ToLower(other) + name[at+len(part):]
-			if other != recType && !siblings[sibling] && !i.has(recordSet{sibling, endpoint.RecordTypeTXT}) {
-				complete = false
-				break
-			}
-		}
-		if complete {
-			return true
+		if before, ok := strings.CutSuffix(head, joined); ok {
+			places = append(places, [2]int{len(before), len(before) + len(recType)})
 		}
 	}
-	return false
+	return places
+}
+
+// typeInAffix finds a record type anywhere in what a prefix or suffix has added
+// to the protected name.
+func typeInAffix(name, protected string, types map[string]struct{}) [][2]int {
+	first, _, _ := strings.Cut(protected, ".")
+	head := strings.TrimSuffix(name, strings.TrimPrefix(protected, first))
+	from, to := 0, len(head)
+	if strings.HasSuffix(head, first) {
+		to -= len(first)
+	} else if strings.HasPrefix(head, first) {
+		from = len(first)
+	}
+	var places [][2]int
+	for recType := range types {
+		for at := from; at+len(recType) <= to; at++ {
+			if strings.EqualFold(name[at:at+len(recType)], recType) {
+				places = append(places, [2]int{at, at + len(recType)})
+			}
+		}
+	}
+	return places
+}
+
+func isAlphanumeric(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
 // heritageOwner returns the owner named by an ownership TXT value. It reports

@@ -300,6 +300,11 @@ var batchWideCodes = map[string]bool{
 // meet every later name as well, so those stop the batch, as does anything
 // unrecognized.
 func rejectsOneName(err error) bool {
+	var several interface{ Unwrap() []error }
+	if errors.As(err, &several) {
+		// A refusal, and what went wrong while it was dealt with.
+		return !slices.ContainsFunc(several.Unwrap(), func(err error) bool { return !rejectsOneName(err) })
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}

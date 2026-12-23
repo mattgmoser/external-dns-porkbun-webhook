@@ -605,6 +605,17 @@ func TestInternationalizedZoneAndFilter(t *testing.T) {
 	}
 }
 
+// The punycode conversion objects to ab--cd, which DNS and Porkbun allow.
+func TestInternationalizedFilterWithDoubleHyphen(t *testing.T) {
+	prov := newTestProvider(t, newFakePorkbun(), func(cfg *Config) {
+		cfg.Domain = "xn--bcher-kva.example"
+		cfg.DomainFilter = endpoint.NewDomainFilter([]string{"ab--cd.xn--bcher-kva.example"})
+	})
+	if !prov.nameInScope("www.ab--cd.xn--bcher-kva.example") || prov.nameInScope("www.xn--bcher-kva.example") {
+		t.Errorf("scope = %v", prov.include)
+	}
+}
+
 func TestExplicitFilterMatchingPreservesWildcardLabels(t *testing.T) {
 	var logs bytes.Buffer
 	logger := log.StandardLogger()
