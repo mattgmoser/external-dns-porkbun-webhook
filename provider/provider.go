@@ -412,7 +412,7 @@ func (p *Provider) checkZone(changes *plan.Changes, drift *drift, idx *index) er
 	if err := idx.checkMissingOwnership(changes); err != nil {
 		return err
 	}
-	return p.checkCNAMEConflict(changes, idx)
+	return p.checkExclusion(changes, idx)
 }
 
 // applyName applies the changes for one DNS name. The layouts were validated by
@@ -443,9 +443,9 @@ func (p *Provider) applyName(ctx context.Context, batch *nameBatch, idx *index) 
 //
 // Instead, the new ownership records are written first, then a record that is
 // going away is rewritten in place, and the old ownership records go last. A
-// CNAME cannot share its name, so before it can take the place of several
-// records, all but one of them have to go. An A record is kept if there is one,
-// because that is what most clients can use if Porkbun refuses the CNAME.
+// CNAME or ALIAS cannot take the place of several addresses at once: all but one
+// of them have to go before. An A record is kept if there is one, because that is
+// what most clients can use if Porkbun refuses the new record.
 func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index) error {
 	oldPrimaries, oldOwnership := splitOwnership(batch.changes.Delete)
 	newPrimaries, newOwnership := splitOwnership(batch.changes.Create)
@@ -472,15 +472,19 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 			if err != nil {
 				return fmt.Errorf("replace the records of %s/%s: %w", ep.DNSName, ep.RecordType, err)
 			}
-			for in.Type == endpoint.RecordTypeCNAME && len(obsolete) > 1 {
-				if err := p.deleteIndexedRecord(ctx, idx, obsolete[0], "delete-on-type-change"); err != nil {
+			// Records that exclude the new one make room for it, and the last of them
+			// becomes the new one.
+			rivals := idx.excluding(obsolete, in.Type)
+			for ; len(rivals) > 1; rivals = rivals[1:] {
+				if err := p.deleteIndexedRecord(ctx, idx, rivals[0], "delete-on-type-change"); err != nil {
 					return fmt.Errorf("make room for %s/%s: %w", ep.DNSName, ep.RecordType, err)
 				}
-				obsolete = obsolete[1:]
+				obsolete = without(obsolete, rivals[0])
 			}
 			if len(obsolete) > 0 && len(idx.match(ep.DNSName, ep.RecordType, target)) == 0 {
-				err = p.replaceRecord(ctx, ep, target, obsolete[0], idx, "replace-on-type-change")
-				obsolete = obsolete[1:]
+				old := append(rivals, obsolete...)[0]
+				err = p.replaceRecord(ctx, ep, target, old, idx, "replace-on-type-change")
+				obsolete = without(obsolete, old)
 			} else {
 				err = p.convergeTarget(ctx, ep, target, idx, "create-on-type-change", "edit-on-type-change")
 			}
@@ -500,6 +504,34 @@ func (p *Provider) changeType(ctx context.Context, batch *nameBatch, idx *index)
 		}
 	}
 	return nil
+}
+
+// excludes reports whether Porkbun refuses records of two types at one name. A
+// CNAME stands alone. An ALIAS is one that Porkbun's name servers resolve
+// themselves: it may share its name with text or mail records, for example, but
+// not with addresses. Porkbun's documentation only mentions the CNAME.
+func excludes(a, b string) bool {
+	if a == endpoint.RecordTypeCNAME || b == endpoint.RecordTypeCNAME {
+		return true
+	}
+	flat := func(t string) bool { return t == "ALIAS" }
+	address := func(t string) bool { return t == endpoint.RecordTypeA || t == endpoint.RecordTypeAAAA }
+	return flat(a) && (flat(b) || address(b)) || flat(b) && address(a)
+}
+
+// excluding returns those records that exclude one of the given Porkbun type.
+func (i *index) excluding(ids []string, recType string) []string {
+	var out []string
+	for _, id := range ids {
+		if excludes(recType, strings.ToUpper(strings.TrimSpace(i.byID[id].Type))) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func without(ids []string, id string) []string {
+	return slices.DeleteFunc(slices.Clone(ids), func(other string) bool { return other == id })
 }
 
 // typeRank orders record types by how many clients depend on them.
@@ -1229,13 +1261,12 @@ func (i *index) add(r porkbun.Record, k recordKey) {
 	i.byName[k.name][r.ID] = k
 }
 
-// checkCNAMEConflict refuses to create a CNAME at a name that keeps another
-// record, or any record at a name that keeps a CNAME. Porkbun never accepts
-// that. Left to Porkbun, each attempt would cost four requests and write an
-// ownership record only to remove it, on every cycle. It is a lasting state with
-// policy=upsert-only: ExternalDNS then asks for the new record type but not for
-// the removal of the old one.
-func (p *Provider) checkCNAMEConflict(changes *plan.Changes, idx *index) error {
+// checkExclusion refuses to create a record at a name that keeps another one of a
+// type that excludes it. Left to Porkbun, each attempt would cost four requests
+// and write an ownership record only to remove it, on every cycle. It is a lasting
+// state with policy=upsert-only: ExternalDNS then asks for the new record type but
+// not for the removal of the old one.
+func (p *Provider) checkExclusion(changes *plan.Changes, idx *index) error {
 	creates, _ := splitOwnership(changes.Create)
 	if len(creates) == 0 {
 		return nil
@@ -1256,21 +1287,21 @@ func (p *Provider) checkCNAMEConflict(changes *plan.Changes, idx *index) error {
 		if err != nil {
 			return err
 		}
-		if foreign, ok := idx.foreign[ep.DNSName]; ok && in.Type == endpoint.RecordTypeCNAME {
-			return validationErrorf("%s cannot have a CNAME record beside its %s record", ep.DNSName, foreign)
+		if foreign, ok := idx.foreign[ep.DNSName]; ok && excludes(in.Type, foreign) {
+			return validationErrorf("Porkbun does not accept a new %s record beside the %s record at %s", in.Type, foreign, ep.DNSName)
 		}
 		for set := range idx.unreadable {
-			if set.name == ep.DNSName && in.Type == endpoint.RecordTypeCNAME {
-				return validationErrorf("%s cannot have a CNAME record beside its %s record, which this provider cannot read", ep.DNSName, set.recType)
+			if set.name == ep.DNSName && excludes(in.Type, set.recType) {
+				return validationErrorf("Porkbun does not accept a new %s record beside the %s record at %s, which this provider cannot read", in.Type, set.recType, ep.DNSName)
 			}
 		}
 		for id := range idx.byName[ep.DNSName] {
 			if _, ok := settled[id]; ok {
 				continue
 			}
-			// The Porkbun type matters here: an ALIAS may share its name.
-			if existing := strings.ToUpper(strings.TrimSpace(idx.byID[id].Type)); in.Type == endpoint.RecordTypeCNAME || existing == endpoint.RecordTypeCNAME {
-				return validationErrorf("%s cannot have a %s record beside its %s record, which this plan does not remove", ep.DNSName, in.Type, existing)
+			// The type at Porkbun matters: ExternalDNS sees an ALIAS as a CNAME.
+			if existing := strings.ToUpper(strings.TrimSpace(idx.byID[id].Type)); excludes(in.Type, existing) {
+				return validationErrorf("Porkbun does not accept a new %s record beside the %s record at %s, which this plan does not remove", in.Type, existing, ep.DNSName)
 			}
 		}
 	}
