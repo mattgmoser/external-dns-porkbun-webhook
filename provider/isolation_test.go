@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -945,12 +944,8 @@ func TestStalePlanIsHeldAndPlannedAgain(t *testing.T) {
 				t.Errorf("ownership = %v, want %v", got, wantOwner)
 			}
 
-			// The next cycle plans from a fresh view and settles without a hold, unless
-			// the new record would belong to the other controller.
-			err = reconcile(t, reg, desired...)
-			if !tt.exists && slices.Contains(wantOwner, "TXT "+foreign) {
-				assertHeld(t, err, name)
-			} else if err != nil {
+			// The next cycle plans from a fresh view and settles without a hold.
+			if err := reconcile(t, reg, desired...); err != nil {
 				t.Errorf("next cycle: %v", err)
 			}
 		})

@@ -131,7 +131,6 @@ The webhook handles each DNS name by itself. It leaves a name exactly as it is, 
 - Porkbun refuses one of its records, for example a CNAME beside a TXT record. In a zone that has reached Porkbun's limit of 2,500 records, that includes every new record, and a change of record type, which needs one more record for a moment;
 - its records or their owner changed in Porkbun after ExternalDNS read them. The next cycle works with the new state. The webhook checks this right before it starts to write a batch, so a change that someone makes while a long batch is running can still be overwritten;
 - two ownership records name different owners for it;
-- it is new, but another owner's ownership record is already there, often one left by a cluster that no longer exists. ExternalDNS would create the name without an ownership record of its own and never update or delete it. If nothing uses that `TXT` record any more, delete it;
 - Porkbun gave no clear answer to the last change, for example because of a timeout. The name waits for up to two minutes, until it is clear whether the change took effect;
 - its deletion would exceed `MAX_DELETES`.
 
@@ -402,6 +401,12 @@ Porkbun keeps restore points of a zone and can put one back. To use one after an
 ### Before adding a record by hand
 
 ExternalDNS recognises its records by a `TXT` record beside each of them, such as `external-dns-a.app.example.com` for `app.example.com`. If one of those outlives its record, ExternalDNS does not notice it, and takes whatever you add under that name for its own; `policy: sync` then deletes it. That can happen if the Pod is killed in the middle of a change or restarts during a Porkbun outage, and very old ExternalDNS versions left ownership records without a record type in their name. So before you add a record by hand under a name that ExternalDNS once managed, delete its ownership record.
+
+### Moving to another cluster
+
+A new cluster takes over the records of the old one if it has the same `txtOwnerId`, `txtPrefix` and `txt-wildcard-replacement`. Stop the old ExternalDNS before you start the new one.
+
+With a different `txtOwnerId`, ExternalDNS leaves the old records alone, because they belong to the old owner. Delete them in Porkbun, **together with their ownership records**. If only the ownership records are left, ExternalDNS creates its records without adding ownership records of its own, and then never updates or deletes them. It does that with every DNS provider. To repair such a name, delete both the record and the old ownership record; ExternalDNS then creates both again.
 
 ### Clusters shared by several teams
 

@@ -61,6 +61,7 @@ type Provider struct {
 	operation opLock
 	cache     *recordCache
 	view      zoneView              // the zone as Records last returned it; nil once a batch has used it
+	unread    bool                  // the last batch came without a read before it
 	unsettled map[string]*unsettled // names a failed write has left open, by the name of their batch
 	lastWrite write                 // the latest request that changes the zone
 
@@ -326,13 +327,14 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 	defer p.publishOpenNames()
 	seen := p.view
 	p.view = nil
+	skipped := seen == nil && !p.unread
+	p.unread = seen == nil
 
 	batches, err := p.splitByName(changes)
 	if err != nil {
 		return err
 	}
 	p.holdRejected(batches)
-	p.holdUnsettled(batches)
 	held := &HeldError{}
 	result := func(err error) error {
 		for _, batch := range batches {
@@ -361,7 +363,10 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 		return result(fmt.Errorf("retrieve before apply: %w", err))
 	}
 	idx := indexRecords(p.scopedRecords(current))
+	p.forgetFinished(&idx)
+	p.holdUnsettled(batches)
 	drift := compareViews(seen, viewOf(current))
+	drift.skipped = skipped
 	for _, batch := range ready(batches) {
 		if err := p.checkZone(&batch.changes, drift, &idx); err != nil {
 			batch.hold(err)
@@ -407,9 +412,6 @@ func (p *Provider) checkZone(changes *plan.Changes, drift *drift, idx *index) er
 		return err
 	}
 	if err := idx.checkOwner(changes); err != nil {
-		return err
-	}
-	if err := idx.checkMissingOwnership(changes); err != nil {
 		return err
 	}
 	return p.checkExclusion(changes, idx)
@@ -1352,6 +1354,7 @@ func viewOf(records []porkbun.Record) zoneView {
 type drift struct {
 	seen, now zoneView
 	texts     []string // names whose TXT records differ
+	skipped   bool     // no read before this batch, but there was one before the last
 }
 
 // compareViews returns the drift between two reads. seen is nil if ExternalDNS
@@ -1374,7 +1377,11 @@ func compareViews(seen, now zoneView) *drift {
 func (d *drift) check(changes *plan.Changes, idx *index) error {
 	primaries, ownership := splitOwnership(changes.Create)
 	if d.seen == nil {
-		if len(primaries) > len(ownership) {
+		// The TXT registry reads the zone before every batch, so this happens once,
+		// when the webhook has restarted in between. The CRD registry reads it only
+		// after a batch that has succeeded. It has no ownership records at all, so
+		// nothing can be gone, and waiting for a read would never end.
+		if d.skipped && len(primaries) > len(ownership) {
 			return errors.New("ExternalDNS has not read the zone since its last change, so an ownership record that it counts on may be gone")
 		}
 		return idx.checkClaims(changes)

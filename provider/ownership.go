@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -194,6 +193,18 @@ func (p *Provider) freshIndex(ctx context.Context) (index, error) {
 	return indexRecords(p.scopedRecords(records)), nil
 }
 
+// forgetFinished drops names that have no ownership record to settle, once the
+// zone shows their write or the time for it is up. That cannot mislead a plan, so
+// it need not wait for Records, which ExternalDNS's CRD registry calls only after
+// a batch that has succeeded.
+func (p *Provider) forgetFinished(zone *index) {
+	for name, open := range p.unsettled {
+		if len(open.claims) == 0 && (!open.waiting() || open.write.landed(zone)) {
+			delete(p.unsettled, name)
+		}
+	}
+}
+
 // holdUnsettled holds every name that a failed write has left open. A second
 // write on top of one whose outcome is unknown could end in either order.
 func (p *Provider) holdUnsettled(batches []*nameBatch) {
@@ -294,55 +305,6 @@ func (i *index) checkOwner(changes *plan.Changes) error {
 		}
 	}
 	return nil
-}
-
-// checkMissingOwnership refuses a create that counts on another owner's ownership
-// record. ExternalDNS adds none to a create if there is one already, whoever wrote
-// it, for example a cluster that no longer exists. It would then take the record
-// for the other owner's and never change it again, and that one might delete it.
-//
-// The plan does not say which record that is, so this looks at all whose name
-// begins or ends with the first label of the created name. That of a wildcard
-// name is replaced. If enough of them can be ours, the create passes.
-func (i *index) checkMissingOwnership(changes *plan.Changes) error {
-	primaries, ownership := splitOwnership(changes.Create)
-	missing := len(primaries) - len(ownership)
-	if missing <= 0 || primaries[0].Labels[endpoint.OwnerLabelKey] == "" {
-		return nil
-	}
-	first, parent, _ := strings.Cut(primaries[0].DNSName, ".")
-	var foreign []string
-	for _, name := range sortedMapKeys(i.byName) {
-		head, sameParent := strings.CutSuffix(name, "."+parent)
-		if !sameParent || first != "*" && !strings.HasPrefix(head, first) && !strings.HasSuffix(head, first) {
-			continue
-		}
-		owners := map[string]bool{}
-		for _, k := range i.byName[name] {
-			if k.recType != endpoint.RecordTypeTXT {
-				continue
-			}
-			if owner, plain := heritageOwner(k.target); plain {
-				owners[owner] = true
-			} else if _, err := base64.StdEncoding.DecodeString(k.target); err == nil {
-				// It may be encrypted, and then it may be ours.
-				owners[primaries[0].Labels[endpoint.OwnerLabelKey]] = true
-			}
-		}
-		if owners[primaries[0].Labels[endpoint.OwnerLabelKey]] && len(owners) == 1 {
-			missing--
-		} else if len(owners) > 0 {
-			delete(owners, primaries[0].Labels[endpoint.OwnerLabelKey])
-			foreign = append(foreign, fmt.Sprintf("%s (owner %q)", name, sortedMapKeys(owners)[0]))
-		}
-	}
-	if missing <= 0 || len(foreign) == 0 {
-		return nil
-	}
-	if len(foreign) > 5 {
-		foreign = append(foreign[:5], "another one")
-	}
-	return validationErrorf("ExternalDNS would create it under the ownership record of another owner, and then never change it again: %s. Delete that TXT record if its owner no longer needs it", strings.Join(foreign, " or "))
 }
 
 // checkClaims refuses to change or delete a record whose ownership record is
