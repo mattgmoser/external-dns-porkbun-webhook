@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -300,12 +301,14 @@ func TestExternalDNSV023TXTRegistryForceUpdateRepair(t *testing.T) {
 	if err := registry.ApplyChanges(context.Background(), repairPlan.Changes); err == nil {
 		t.Fatal("forced ownership repair failure unexpectedly succeeded")
 	}
-	if _, err := registry.Records(context.Background()); err == nil {
-		t.Fatal("Records succeeded while the missing ownership repair remained blocked")
-	}
 	fake.failCreateType.Store("")
+	// The old ownership record still protects the name, so it is simply planned
+	// again.
 	if _, err := registry.Records(context.Background()); err != nil {
-		t.Fatalf("Records did not complete the queued ownership repair: %v", err)
+		t.Fatal(err)
+	}
+	if err := registry.ApplyChanges(context.Background(), repairPlan.Changes); err != nil {
+		t.Fatalf("retry of the ownership repair: %v", err)
 	}
 
 	fake.mu.Lock()
@@ -482,10 +485,22 @@ func TestExternalDNSV023TXTRegistryPartialDeleteRecovery(t *testing.T) {
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{endpoint.RecordTypeTXT: 1})
 
-	if _, err := registry.Records(context.Background()); err == nil {
-		t.Fatal("Records succeeded while an invisible ownership cleanup was still failing")
+	// ExternalDNS cannot see an ownership record without its record. Until this
+	// one is gone the name is off limits, but the rest of the zone is not.
+	if _, err := registry.Records(context.Background()); err != nil {
+		t.Fatalf("one ownership record that cannot be deleted blocked the zone: %v", err)
 	}
+	other := endpoint.NewEndpoint("other.example.com", endpoint.RecordTypeA, "192.0.2.11")
+	again := endpoint.NewEndpoint("delete-recover.example.com", endpoint.RecordTypeA, "192.0.2.12")
+	assertHeld(t, registry.ApplyChanges(context.Background(), &plan.Changes{Create: []*endpoint.Endpoint{again, other}}), again.DNSName)
+	assertFakeRecordTypes(t, fake, map[string]int{endpoint.RecordTypeA: 1, endpoint.RecordTypeTXT: 2})
 	fake.failDeleteType.Store("")
+	if current, err = registry.Records(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.ApplyChanges(context.Background(), &plan.Changes{Delete: current}); err != nil {
+		t.Fatal(err)
+	}
 	current, err = registry.Records(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -642,10 +657,32 @@ func TestExternalDNSV023TXTRegistryPartialUpdateRemovesOrphan(t *testing.T) {
 		t.Fatalf("planner did not produce the expected update: %+v", updatePlan.Changes)
 	}
 
-	fake.failCreateType.Store("ALIAS")
-	if err := registry.ApplyChanges(context.Background(), updatePlan.Changes); err == nil {
-		t.Fatal("forced replacement failure unexpectedly succeeded")
+	// Porkbun refuses the new target. The old answer and its owner must survive.
+	const name, ownerName = "update-recover.example.com", "external-dns-cname.update-recover.example.com"
+	wantPrimary, wantOwner := fake.contents(name), fake.contents(ownerName)
+	fake.failEditContent.Store("new.example.net")
+	err = registry.ApplyChanges(context.Background(), updatePlan.Changes)
+	assertHeld(t, err, name)
+	if got := fake.contents(name); !reflect.DeepEqual(got, wantPrimary) {
+		t.Fatalf("a rejected target change altered the live record: got %v, want %v", got, wantPrimary)
 	}
+	if got := fake.contents(ownerName); !reflect.DeepEqual(got, wantOwner) {
+		t.Fatalf("a rejected target change altered ownership: got %v, want %v", got, wantOwner)
+	}
+
+	// If the primary was removed by hand after the plan was made, the update has
+	// to create it. When that fails there is nothing left to own, so the
+	// ownership record must go too.
+	fake.failEditContent.Store("")
+	fake.mu.Lock()
+	for id, record := range fake.records {
+		if record.Name == name {
+			delete(fake.records, id)
+		}
+	}
+	fake.mu.Unlock()
+	fake.failCreateType.Store("ALIAS")
+	assertHeld(t, registry.ApplyChanges(context.Background(), updatePlan.Changes), name)
 	assertFakeRecordTypes(t, fake, map[string]int{})
 	current, err = registry.Records(context.Background())
 	if err != nil {
@@ -672,7 +709,7 @@ func TestExternalDNSV023TXTRegistryOwnershipUpdateFailureLeavesPrimaryUntouched(
 	ownershipNew.Labels[endpoint.OwnedRecordLabelKey] = primaryNew.DNSName
 
 	fake.failEditContent.Store("new-owner")
-	err := prov.ApplyChanges(context.Background(), &plan.Changes{
+	err := applyAfterRead(prov, &plan.Changes{
 		UpdateOld: []*endpoint.Endpoint{primaryOld, ownershipOld},
 		UpdateNew: []*endpoint.Endpoint{primaryNew, ownershipNew},
 	})
@@ -688,7 +725,9 @@ func TestExternalDNSV023TXTRegistryOwnershipUpdateFailureLeavesPrimaryUntouched(
 	}
 }
 
-func TestExternalDNSV023TXTRegistryMixedOwnershipUpdateFailsClosedUntilRepaired(t *testing.T) {
+// Two ownership values at one name are left by an update that got only half way.
+// Both are ours, so the name stays owned, and the next cycle removes the old one.
+func TestExternalDNSV023TXTRegistryMixedOwnershipUpdateIsFinishedByTheNextOne(t *testing.T) {
 	fake := newFakePorkbun()
 	fake.seed(
 		porkbun.Record{ID: "primary", Name: "owner-repair.example.com", Type: endpoint.RecordTypeA, Content: "192.0.2.1", TTL: "600"},
@@ -708,46 +747,27 @@ func TestExternalDNSV023TXTRegistryMixedOwnershipUpdateFailsClosedUntilRepaired(
 		UpdateNew: []*endpoint.Endpoint{primaryNew, ownershipNew},
 	}
 
-	fake.failEditContent.Store("new-owner")
-	if err := prov.ApplyChanges(context.Background(), changes); err == nil {
+	// Both values are there, so the update only has to remove the old one.
+	fake.failDeleteContent.Store("old-owner")
+	if err := applyAfterRead(prov, changes); err == nil {
 		t.Fatal("forced mixed ownership repair failure unexpectedly succeeded")
 	}
-	if _, err := prov.Records(context.Background()); err == nil {
-		t.Fatal("Records exposed ambiguous ownership while repair remained blocked")
+	if got := fake.contents(primaryNew.DNSName); !reflect.DeepEqual(got, []string{"A 192.0.2.1"}) {
+		t.Fatalf("the address changed although its ownership update failed: %v", got)
 	}
 
-	fake.failEditContent.Store("")
+	fake.failDeleteContent.Store("")
 	if _, err := prov.Records(context.Background()); err != nil {
-		t.Fatalf("Records did not complete pending ownership repair: %v", err)
+		t.Fatal(err)
 	}
-	fake.mu.Lock()
-	primary := fake.records["primary"]
-	ownerTargets := make([]string, 0)
-	for _, record := range fake.records {
-		if record.Name == ownershipNew.DNSName && record.Type == endpoint.RecordTypeTXT {
-			ownerTargets = append(ownerTargets, record.Content)
-		}
+	if err := applyAfterRead(prov, changes); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
-	fake.mu.Unlock()
-	if primary.Content != "192.0.2.1" {
-		t.Fatalf("repair mutated primary before the failed batch was retried: %+v", primary)
+	if got := fake.contents(primaryNew.DNSName); !reflect.DeepEqual(got, []string{"A 192.0.2.2"}) {
+		t.Fatalf("address after the retry = %v", got)
 	}
-	if len(ownerTargets) != 1 || ownerTargets[0] != "new-owner" {
-		t.Fatalf("ownership repair left targets %v, want one new-owner", ownerTargets)
-	}
-	if err := prov.ApplyChanges(context.Background(), changes); err != nil {
-		t.Fatalf("retry after ownership repair failed: %v", err)
-	}
-	fake.mu.Lock()
-	primaryTargets := make([]string, 0)
-	for _, record := range fake.records {
-		if record.Name == primaryNew.DNSName && record.Type == endpoint.RecordTypeA {
-			primaryTargets = append(primaryTargets, record.Content)
-		}
-	}
-	fake.mu.Unlock()
-	if len(primaryTargets) != 1 || primaryTargets[0] != "192.0.2.2" {
-		t.Fatalf("retry left primary targets %v, want one 192.0.2.2", primaryTargets)
+	if got := fake.contents(ownershipNew.DNSName); !reflect.DeepEqual(got, []string{"TXT new-owner"}) {
+		t.Fatalf("ownership after the retry = %v", got)
 	}
 }
 
@@ -764,7 +784,7 @@ func TestExternalDNSV023TXTRegistryCreateRecoveryCleansTypeSpecificOwnership(t *
 	changes := &plan.Changes{Create: []*endpoint.Endpoint{primary, ownership}}
 
 	fake.failCreateType.Store(endpoint.RecordTypeA)
-	if err := prov.ApplyChanges(context.Background(), changes); err == nil {
+	if err := applyAfterRead(prov, changes); err == nil {
 		t.Fatal("forced primary failure unexpectedly succeeded")
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{endpoint.RecordTypeAAAA: 1})
@@ -772,7 +792,7 @@ func TestExternalDNSV023TXTRegistryCreateRecoveryCleansTypeSpecificOwnership(t *
 	// v0.23 always type-qualifies generated ownership names, so the AAAA sibling
 	// must not preserve the failed A record's orphaned TXT marker.
 	fake.failCreateType.Store("")
-	if err := prov.ApplyChanges(context.Background(), changes); err != nil {
+	if err := applyAfterRead(prov, changes); err != nil {
 		t.Fatal(err)
 	}
 	assertFakeRecordTypes(t, fake, map[string]int{
@@ -967,11 +987,10 @@ func TestExternalDNSV023TXTRegistryUpdatesStoredOwnershipValue(t *testing.T) {
 func TestExternalDNSV023TXTRegistryConvergesSourceNameSpelling(t *testing.T) {
 	const ownerID = "registry-name-spelling-test"
 	tests := map[string]string{
-		"App.Example.com":    "App.Example.com",
-		"app.example.com.":   "app.example.com.",
-		"app.example.com ":   "app.example.com",
-		"App.Example.com. ":  "App.Example.com.",
-		"\u0130.example.com": "i.example.com",
+		"App.Example.com":   "App.Example.com",
+		"app.example.com.":  "app.example.com.",
+		"app.example.com ":  "app.example.com",
+		"App.Example.com. ": "App.Example.com.",
 	}
 	for name, want := range tests {
 		t.Run(name, func(t *testing.T) {

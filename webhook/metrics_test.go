@@ -51,3 +51,43 @@ func TestMetricsHandlerEscapesLabels(t *testing.T) {
 		t.Fatalf("escaped route label not found in exposition:\n%s", body)
 	}
 }
+
+func TestMetricsCountPorkbunRequestsByOutcome(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics()
+	for range 3 {
+		m.ObservePorkbunRequest("create", "success")
+	}
+	m.ObservePorkbunRequest("create", "rate_limited")
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, line := range []string{
+		`edns_porkbun_api_requests_total{operation="create",outcome="success"} 3`,
+		`edns_porkbun_api_requests_total{operation="create",outcome="rate_limited"} 1`,
+	} {
+		if !strings.Contains(rec.Body.String(), "\n"+line+"\n") {
+			t.Errorf("exposition lacks %q", line)
+		}
+	}
+}
+
+// Prometheus alerts on batches that approach the deadline need buckets there.
+func TestLongBatchesAreDistinguishable(t *testing.T) {
+	t.Parallel()
+
+	h := newHistogram()
+	h.Observe(100)
+	h.Observe(270)
+	previous := uint64(0)
+	steps := 0
+	for i := range h.buckets {
+		if h.counts[i] != previous {
+			steps++
+			previous = h.counts[i]
+		}
+	}
+	if steps != 2 {
+		t.Fatalf("a 100 s and a 270 s batch fall into the same bucket: %v", h.counts)
+	}
+}

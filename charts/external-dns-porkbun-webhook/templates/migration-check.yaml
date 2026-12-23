@@ -12,5 +12,5 @@
         (eq (index ($state.data | default dict) "topology" | default "") "official-external-dns-same-pod-sidecar") -}}
 {{- end -}}
 {{- if and .Release.IsUpgrade (not $stateOwned) (not $acknowledged) -}}
-{{- fail "chart 0.4.0 changes this release from webhook-only to a complete ExternalDNS deployment; before any in-place upgrade, preserve TXT ownership settings, ensure no second writable controller will remain, and set migration.acknowledgeControllerReplacement=true (the safer legacy migration is uninstall then install)" -}}
+{{- fail "chart 0.4.0 changes this release from webhook-only to a complete ExternalDNS deployment; before any in-place upgrade, preserve TXT ownership settings, ensure no second writable controller will remain, and set migration.acknowledgeControllerReplacement=true (the safer legacy migration is uninstall then install). A client-side preview, such as helm upgrade --dry-run, helm template --is-upgrade or helm diff, also ends up here for a release that was already migrated, because it cannot read the marker in the cluster; preview with --dry-run=server instead of setting the acknowledgement" -}}
 {{- end -}}

@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/miekg/dns v1.1.74
 	github.com/sirupsen/logrus v1.10.2
+	golang.org/x/net v0.65.0
 	sigs.k8s.io/external-dns v0.24.0
 )
 
@@ -51,7 +52,6 @@ require (
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/mod v0.44.0 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/term v0.49.0 // indirect

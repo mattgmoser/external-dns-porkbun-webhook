@@ -2,8 +2,8 @@ apiVersion: v2
 name: external-dns-porkbun-webhook
 description: ExternalDNS with the Porkbun webhook installed as a secure same-Pod sidecar
 type: application
-version: 0.8.0
-appVersion: "0.8.0"
+version: 0.9.0
+appVersion: "0.9.0"
 kubeVersion: ">=1.24.0-0"
 keywords:
   - external-dns
@@ -36,18 +36,30 @@ annotations:
   artifacthub.io/containsSecurityUpdates: "true"
   artifacthub.io/changes: |
     - kind: security
-      description: Rebuilt the webhook on Go 1.27.5, golang.org/x/net v0.65.0 and a current distroless base, clearing the 9 fixable findings in the 0.7.2 image (CVE-2026-97054 MEDIUM, and 8 with no severity assigned); a pre-tag scan of the 0.8.0 image found no findings
+      description: One invalid annotation in any namespace no longer crash-loops ExternalDNS and stops DNS updates for the whole cluster; only the offending name is held and reported
     - kind: security
-      description: The bundled ExternalDNS v0.24.0 controller is unchanged and still the newest upstream release; its image now reports CVE-2026-78661 (HIGH) in golang.org/x/net, which sets this package's grade until upstream publishes a rebuild
+      description: An Ingress with a very long list of hostnames no longer crash-loops ExternalDNS; above 8 MiB of changes at once, or 4 MiB of names in the zone, nothing is applied until the list is shorter
+    - kind: security
+      description: Refuse ExternalDNS's --dry-run flag without the webhook's DRY_RUN; ExternalDNS ignores the flag for webhook providers and writes every change, deletes included
+    - kind: security
+      description: The bundled ExternalDNS v0.24.0 controller is unchanged and still the newest upstream release; findings in its image set this package's grade until upstream publishes a rebuild
+    - kind: fixed
+      description: A changed target or record type is rewritten in place, so a name keeps resolving and a refused change no longer deletes the live record
+    - kind: fixed
+      description: Records no longer end up without an ownership record after a slow create, and ownership records no longer outlive their record when the Pod stops
+    - kind: fixed
+      description: A first sync that does not fit into one deadline now makes progress every cycle instead of starting over
+    - kind: fixed
+      description: The documented move to the annotation prefix external-dns.kubernetes.io/ no longer deletes records under policy sync
+    - kind: added
+      description: MAX_DELETES, a limit on how many names one reconciliation may remove, and metrics for held names and Porkbun requests
     - kind: changed
-      description: Moved the dependency to the official ExternalDNS chart 1.24.0, which adds the eventsEmit, fqdnTemplates and hostUsers values and admission validation in its CRDs wherever those CRD schemas are installed
-    - kind: changed
-      description: Updated github.com/miekg/dns to v1.1.74 and the golang.org/x modules
+      description: The chart refuses settings that lose records or cannot work, and accepts a mirrored controller image; see the README section on upgrading to chart 0.9.0
   artifacthub.io/images: |
     - name: external-dns
       image: registry.k8s.io/external-dns/external-dns:v0.24.0
     - name: porkbun-webhook
-      image: ghcr.io/mattgmoser/external-dns-porkbun-webhook:0.8.0
+      image: ghcr.io/mattgmoser/external-dns-porkbun-webhook:0.9.0
       platforms:
         - linux/amd64
         - linux/arm64

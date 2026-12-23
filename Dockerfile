@@ -2,9 +2,9 @@
 ## Builds for amd64, arm64, arm/v7. Final image is distroless static (~3 MB + binary).
 
 # Keep the Go version a literal tag: Dependabot cannot parse an ARG-interpolated
-# FROM, so a variable here silently hides Go security releases from it. It must
-# match the go.mod toolchain line, which CI builds and tests with
-# (scripts/verify-go-version.sh enforces this).
+# FROM, so a variable here silently hides Go security releases from it. CI builds
+# and tests with this release too, and scripts/verify-go-version.sh checks that
+# it is not older than the one go.mod asks for.
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 

@@ -9,7 +9,9 @@
 //	OPS_LISTEN                 (default ":8080")  - healthz/readyz/metrics
 //	DOMAIN_FILTER              (default = PORKBUN_DOMAIN, comma-separated for multiple)
 //	DRY_RUN                    (default false)
+//	MAX_DELETES                (default 0 = no limit) - most names one reconciliation may delete
 //	CACHE_TTL                  (default "1m")     - cache for record retrieval
+//	APPLY_TIMEOUT              (default "4m30s")  - longest write batch; keep it below ExternalDNS's deadline
 //	LOG_LEVEL                  (default "info")
 //	LOG_FORMAT                 (default "text", or "json")
 package main
@@ -20,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -46,17 +50,21 @@ func run() error {
 		return err
 	}
 	configureLogging(cfg)
+	limitMemory("/sys/fs/cgroup/memory.max")
 
 	log.WithFields(log.Fields{
 		"version":       Version,
 		"domain":        cfg.Domain,
 		"domain_filter": cfg.DomainFilter,
 		"dry_run":       cfg.DryRun,
+		"max_deletes":   cfg.MaxDeletes,
+		"apply_timeout": cfg.ApplyTimeout.String(),
 		"webhook_addr":  cfg.WebhookListen,
 		"ops_addr":      cfg.OpsListen,
-		"cache_ttl":     cfg.CacheTTL,
+		"cache_ttl":     cfg.CacheTTL.String(),
 	}).Info("starting external-dns-porkbun-webhook")
 
+	metrics := webhook.NewMetrics()
 	prov, err := provider.New(provider.Config{
 		APIKey:       cfg.APIKey,
 		SecretAPIKey: cfg.SecretAPIKey,
@@ -64,15 +72,19 @@ func run() error {
 		DomainFilter: endpoint.NewDomainFilter(cfg.DomainFilter),
 		DryRun:       cfg.DryRun,
 		CacheTTL:     cfg.CacheTTL,
+		MaxDeletes:   cfg.MaxDeletes,
+		OnRequest:    metrics.ObservePorkbunRequest,
 	})
 	if err != nil {
 		return fmt.Errorf("provider init: %w", err)
 	}
 
 	srv := webhook.New(webhook.Config{
-		Provider: prov,
-		Addr:     cfg.WebhookListen,
-		OpsAddr:  cfg.OpsListen,
+		Provider:     prov,
+		Addr:         cfg.WebhookListen,
+		OpsAddr:      cfg.OpsListen,
+		ApplyTimeout: cfg.ApplyTimeout,
+		Metrics:      metrics,
 	})
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -85,6 +97,23 @@ func run() error {
 	return nil
 }
 
+// limitMemory tells the garbage collector how much memory the container has.
+// Otherwise the heap may grow to twice what is in use, and the kernel ends the
+// process although it needed less. The rest is for what is not on Go's heap.
+func limitMemory(cgroupFile string) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return // the runtime has applied it
+	}
+	content, err := os.ReadFile(cgroupFile)
+	if err != nil {
+		return // not in a container
+	}
+	// "max" means no limit.
+	if limit, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64); err == nil && limit > 0 {
+		debug.SetMemoryLimit(limit / 6 * 5)
+	}
+}
+
 // ----- config -----
 
 type config struct {
@@ -95,7 +124,9 @@ type config struct {
 	WebhookListen string
 	OpsListen     string
 	DryRun        bool
+	MaxDeletes    int
 	CacheTTL      time.Duration
+	ApplyTimeout  time.Duration
 	LogLevel      string
 	LogFormat     string
 }
@@ -107,8 +138,10 @@ func loadConfig() (*config, error) {
 		LogLevel:      getenv("LOG_LEVEL", "info"),
 		LogFormat:     getenv("LOG_FORMAT", "text"),
 	}
-	c.APIKey = os.Getenv("PORKBUN_API_KEY")
-	c.SecretAPIKey = os.Getenv("PORKBUN_SECRET_API_KEY")
+	// A Secret made with --from-file or a plain echo often ends in a newline,
+	// which Porkbun would reject as part of the key.
+	c.APIKey = strings.TrimSpace(os.Getenv("PORKBUN_API_KEY"))
+	c.SecretAPIKey = strings.TrimSpace(os.Getenv("PORKBUN_SECRET_API_KEY"))
 	c.Domain = strings.TrimSpace(os.Getenv("PORKBUN_DOMAIN"))
 
 	if c.APIKey == "" || c.SecretAPIKey == "" {
@@ -121,9 +154,21 @@ func loadConfig() (*config, error) {
 	if df := os.Getenv("DOMAIN_FILTER"); df != "" {
 		for _, f := range strings.Split(df, ",") {
 			f = strings.TrimSpace(f)
-			if f != "" {
-				c.DomainFilter = append(c.DomainFilter, f)
+			if f == "" {
+				continue
 			}
+			// ExternalDNS drops an entry that normalizes to nothing, such as "." or a
+			// soft hyphen, and a filter without entries matches every name.
+			if !endpoint.NewDomainFilter([]string{f}).IsConfigured() {
+				return nil, fmt.Errorf("DOMAIN_FILTER entry %q contains no domain; remove it, or leave DOMAIN_FILTER unset to manage the whole zone", f)
+			}
+			c.DomainFilter = append(c.DomainFilter, f)
+		}
+		// An unset filter means the whole zone. One that was set but names
+		// nothing, such as "," from a template joining empty values, was meant
+		// to narrow the scope, so it must not silently widen it.
+		if len(c.DomainFilter) == 0 {
+			return nil, fmt.Errorf("DOMAIN_FILTER %q contains no domain; leave it unset to manage the whole zone", df)
 		}
 	}
 
@@ -133,15 +178,18 @@ func loadConfig() (*config, error) {
 		return nil, err
 	}
 
-	ttlStr := getenv("CACHE_TTL", "1m")
-	d, err := time.ParseDuration(ttlStr)
+	c.CacheTTL, err = durationEnv("CACHE_TTL", "1m")
 	if err != nil {
-		return nil, fmt.Errorf("CACHE_TTL: %w", err)
+		return nil, err
 	}
-	if d < 0 {
-		return nil, fmt.Errorf("CACHE_TTL must not be negative")
+	c.ApplyTimeout, err = durationEnv("APPLY_TIMEOUT", "4m30s")
+	if err != nil {
+		return nil, err
 	}
-	c.CacheTTL = d
+	c.MaxDeletes, err = strconv.Atoi(strings.TrimSpace(getenv("MAX_DELETES", "0")))
+	if err != nil || c.MaxDeletes < 0 {
+		return nil, fmt.Errorf("MAX_DELETES must be a whole number, 0 for no limit, got %q", os.Getenv("MAX_DELETES"))
+	}
 
 	if _, err := log.ParseLevel(c.LogLevel); err != nil {
 		return nil, fmt.Errorf("LOG_LEVEL %q: %w", c.LogLevel, err)
@@ -172,6 +220,17 @@ func getenv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func durationEnv(k, def string) (time.Duration, error) {
+	d, err := time.ParseDuration(getenv(k, def))
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", k, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must not be negative", k)
+	}
+	return d, nil
 }
 
 func boolEnv(k string, def bool) (bool, error) {

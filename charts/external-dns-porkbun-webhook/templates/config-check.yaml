@@ -1,76 +1,274 @@
+{{- /*
+Refuse values that render but then lose DNS records, expose the provider API or
+cannot start. Every check looks at the value exactly as it is rendered: trimming
+it first would let a padded value pass that the dependency or a binary then does
+not recognise.
+*/ -}}
 {{- $externalDNS := index .Values "external-dns" | default dict -}}
 {{- $provider := index $externalDNS "provider" | default dict -}}
-{{- $providerName := index $provider "name" | default "" | trim -}}
+{{- $providerName := "" -}}
+{{- if kindIs "map" $provider -}}
+  {{- $providerName = index $provider "name" | default "" | toString -}}
+{{- end -}}
 {{- if ne $providerName "webhook" -}}
-{{- fail "external-dns.provider.name must remain webhook; changing it removes the Porkbun sidecar from this chart" -}}
+{{- fail (printf "external-dns.provider.name must be exactly webhook, got %q; anything else removes the Porkbun sidecar from this chart" $providerName) -}}
 {{- end -}}
 {{- $webhook := index $provider "webhook" | default dict -}}
-{{- $env := index $webhook "env" | default list -}}
-{{- $porkbunDomain := "" -}}
-{{- $webhookDomainFilter := "" -}}
-{{- $webhookListen := "" -}}
-{{- $opsListen := "" -}}
-{{- $webhookListenCount := 0 -}}
-{{- $opsListenCount := 0 -}}
-{{- range $entry := $env -}}
-  {{- if eq ($entry.name | default "") "PORKBUN_DOMAIN" -}}
-    {{- $porkbunDomain = $entry.value | default "" -}}
-  {{- else if eq ($entry.name | default "") "DOMAIN_FILTER" -}}
-    {{- $webhookDomainFilter = $entry.value | default "" -}}
-  {{- else if eq ($entry.name | default "") "WEBHOOK_LISTEN" -}}
-    {{- $webhookListen = $entry.value | default "" | trim -}}
-    {{- $webhookListenCount = add1 $webhookListenCount -}}
-  {{- else if eq ($entry.name | default "") "OPS_LISTEN" -}}
-    {{- $opsListen = $entry.value | default "" | trim -}}
-    {{- $opsListenCount = add1 $opsListenCount -}}
+
+{{- /* Collect the webhook container's environment. */ -}}
+{{- $listHint := "Helm replaces lists instead of merging them, so a values file that sets env has to repeat every entry" -}}
+{{- $present := dict -}}
+{{- $literal := dict -}}
+{{- range $entry := index $webhook "env" | default list -}}
+  {{- if or (not (kindIs "map" $entry)) (empty (index ($entry | default dict) "name")) -}}
+    {{- fail (printf "external-dns.provider.webhook.env has an entry without a name. %s" $listHint) -}}
+  {{- end -}}
+  {{- if hasKey $present $entry.name -}}
+    {{- fail (printf "external-dns.provider.webhook.env sets %s more than once" $entry.name) -}}
+  {{- end -}}
+  {{- $_ := set $present $entry.name true -}}
+  {{- if and (hasKey $entry "value") (not (has (kindOf $entry.value) (list "string" "invalid"))) -}}
+    {{- fail (printf "external-dns.provider.webhook.env %s must be a string, got %s; put the value in quotes, or Kubernetes refuses the Deployment" $entry.name (kindOf $entry.value)) -}}
+  {{- end -}}
+  {{- if not (hasKey $entry "valueFrom") -}}
+    {{- $_ := set $literal $entry.name (index $entry "value" | default "" | toString) -}}
   {{- end -}}
 {{- end -}}
-{{- $porkbunDomain = trimSuffix "." (lower (trim $porkbunDomain)) -}}
-{{- $webhookDomainFilter = trimSuffix "." (lower (trim $webhookDomainFilter)) -}}
-{{- if or (empty $porkbunDomain) (eq $porkbunDomain "example.com") -}}
+{{- range $name := list "PORKBUN_API_KEY" "PORKBUN_SECRET_API_KEY" "PORKBUN_DOMAIN" "DOMAIN_FILTER" -}}
+  {{- if not (hasKey $present $name) -}}
+    {{- fail (printf "external-dns.provider.webhook.env must contain %s. %s" $name $listHint) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $extraArgs := index $externalDNS "extraArgs" | default dict -}}
+{{- if not (kindIs "map" $extraArgs) -}}
+{{- fail "external-dns.extraArgs must be a map of flag names to values in this chart, for example {webhook-provider-url: \"http://127.0.0.1:8888\"}; the list form cannot be checked" -}}
+{{- end -}}
+{{- /*
+Collect what ExternalDNS reads: $flags as the dependency renders extraArgs, and
+$settings, which has EXTERNAL_DNS_* variables as well. A flag wins over its
+variable. The checks below look flags up by name. "dry-run " or "dry-run=true"
+would get past them and still set the flag.
+*/ -}}
+{{- $flags := dict -}}
+{{- $settings := dict -}}
+{{- range $entry := index $externalDNS "env" | default list -}}
+  {{- $entry = $entry | default dict -}}
+  {{- $name := index $entry "name" | default "" | toString -}}
+  {{- if or (hasPrefix "EXTERNAL_DNS_" $name) (eq $name "KUBECONFIG") -}}
+    {{- /* A reference cannot be read here, so it gets a value that $unreadable matches. */ -}}
+    {{- $value := hasKey $entry "valueFrom" | ternary "$(valueFrom)" (index $entry "value" | default "") -}}
+    {{- $_ := set $settings ($name | trimPrefix "EXTERNAL_DNS_" | replace "_" "-" | lower) $value -}}
+  {{- end -}}
+{{- end -}}
+{{- range $flag, $value := $extraArgs -}}
+  {{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" $flag) -}}
+    {{- fail (printf "external-dns.extraArgs has the key %q, which is not the plain name of a flag; write name: value, without leading dashes, spaces or =" $flag) -}}
+  {{- end -}}
+  {{- /* An empty list renders no flag, and null the bare flag, like true. */ -}}
+  {{- if not (and (kindIs "slice" $value) (empty $value)) -}}
+    {{- $_ := set $flags $flag (kindIs "invalid" $value | ternary true $value) -}}
+    {{- $_ := set $settings $flag (index $flags $flag) -}}
+  {{- end -}}
+{{- end -}}
+{{- /* ExternalDNS does not accept these flags twice. The others that the dependency renders may repeat. */ -}}
+{{- range $flag, $name := dict "annotation-filter" "annotationFilter" "annotation-prefix" "annotationPrefix" "events" "triggerLoopOnEvent" "gateway-listener-sets" "enableGatewayListenerSets" "gateway-namespace" "gatewayNamespace" "interval" "interval" "label-filter" "labelFilter" "log-format" "logFormat" "log-level" "logLevel" "policy" "policy" "provider" "provider" "registry" "registry" "txt-owner-id" "txtOwnerId" "txt-prefix" "txtPrefix" "txt-suffix" "txtSuffix" -}}
+  {{- $rendered := index $externalDNS $name -}}
+  {{- if has $flag (list "txt-prefix" "txt-suffix") -}}
+    {{- /* It does not accept both of these either. */ -}}
+    {{- $rendered = or (index $externalDNS "txtPrefix") (index $externalDNS "txtSuffix") -}}
+  {{- end -}}
+  {{- if and $rendered (hasKey $flags $flag) -}}
+    {{- fail (printf "external-dns.extraArgs.%s conflicts with a flag that the official chart already renders, and ExternalDNS would not start. Set external-dns.%s instead" $flag $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- /* Kubernetes fills in $(VAR) and the dependency evaluates templates in extraArgs, both too late to be read here. */ -}}
+{{- $unreadable := "[$][(]|[{][{]" -}}
+
+{{- /* Zone and scope. A value that comes from a reference cannot be checked here. */ -}}
+{{- $zone := index $literal "PORKBUN_DOMAIN" | default "" | trim | lower | trimSuffix "." -}}
+{{- $scope := index $literal "DOMAIN_FILTER" | default "" -}}
+{{- if and (hasKey $literal "PORKBUN_DOMAIN") (or (empty $zone) (eq $zone "example.com")) -}}
 {{- fail "set external-dns.provider.webhook.env PORKBUN_DOMAIN to the Porkbun apex zone; the example value is not installable" -}}
 {{- end -}}
-{{- if or (empty $webhookDomainFilter) (eq $webhookDomainFilter "example.com") -}}
-{{- fail "set external-dns.provider.webhook.env DOMAIN_FILTER to the intended webhook scope; the example value is not installable" -}}
+{{- $scopeNames := list -}}
+{{- range $name := splitList "," $scope -}}
+  {{- $name = $name | trim | lower | trimPrefix "." | trimSuffix "." -}}
+  {{- if $name -}}
+    {{- $scopeNames = append $scopeNames $name -}}
+  {{- end -}}
 {{- end -}}
-{{- if or (ne $webhookListenCount 1) (ne $webhookListen "127.0.0.1:8888") -}}
-{{- fail "external-dns.provider.webhook.env must contain exactly one WEBHOOK_LISTEN=127.0.0.1:8888; the unauthenticated mutation endpoint must remain loopback-only" -}}
-{{- end -}}
-{{- if or (ne $opsListenCount 1) (ne $opsListen ":8080") -}}
-{{- fail "external-dns.provider.webhook.env must contain exactly one OPS_LISTEN=:8080 so the Service exposes only health and metrics" -}}
-{{- end -}}
-{{- $extraArgs := index $externalDNS "extraArgs" | default dict -}}
-{{- $providerURL := index $extraArgs "webhook-provider-url" | default "" | trim -}}
-{{- if ne $providerURL "http://127.0.0.1:8888" -}}
-{{- fail "external-dns.extraArgs.webhook-provider-url must be http://127.0.0.1:8888 so ExternalDNS reaches only the same-Pod provider listener" -}}
-{{- end -}}
-{{- $wildcardReplacement := index $extraArgs "txt-wildcard-replacement" | default "" | trim -}}
-{{- if not (regexMatch "^([A-Za-z0-9_]|[A-Za-z0-9_][A-Za-z0-9_-]{0,61}[A-Za-z0-9_])$" $wildcardReplacement) -}}
-{{- fail "external-dns.extraArgs.txt-wildcard-replacement must be one valid 1-63 character DNS label so wildcard ownership TXT records remain valid" -}}
+{{- if and (hasKey $literal "DOMAIN_FILTER") (or (empty $scopeNames) (has "example.com" $scopeNames)) -}}
+{{- fail (printf "set external-dns.provider.webhook.env DOMAIN_FILTER to the intended webhook scope; %q is not installable" $scope) -}}
 {{- end -}}
 {{- $domainFilters := index $externalDNS "domainFilters" | default list -}}
 {{- if empty $domainFilters -}}
 {{- fail "set external-dns.domainFilters to the DNS names this controller may manage" -}}
 {{- end -}}
-{{- range $domainFilter := $domainFilters -}}
-  {{- $normalizedDomainFilter := trimSuffix "." (lower (trim $domainFilter)) -}}
-  {{- if empty $normalizedDomainFilter -}}
+{{- $filterNames := list -}}
+{{- range $filter := $domainFilters -}}
+  {{- $name := $filter | toString | trim | lower | trimPrefix "." | trimSuffix "." -}}
+  {{- if empty $name -}}
     {{- fail "external-dns.domainFilters entries must not be empty" -}}
   {{- end -}}
-  {{- if eq $normalizedDomainFilter "example.com" -}}
+  {{- if eq $name "example.com" -}}
     {{- fail "replace example.com in external-dns.domainFilters before installing" -}}
   {{- end -}}
+  {{- $filterNames = append $filterNames $name -}}
 {{- end -}}
-{{- $txtOwnerID := index $externalDNS "txtOwnerId" | default "" | trim -}}
+{{- /* extraArgs.domain-filter, one name or a list of them, adds to domainFilters. */ -}}
+{{- $extraFilters := index $extraArgs "domain-filter" | default list -}}
+{{- if not (kindIs "slice" $extraFilters) -}}
+  {{- $extraFilters = list $extraFilters -}}
+{{- end -}}
+{{- $extraNames := list -}}
+{{- range $filter := $extraFilters -}}
+  {{- $extraNames = append $extraNames ($filter | toString | trim | lower | trimPrefix "." | trimSuffix ".") -}}
+{{- end -}}
+{{- /* Names can only be compared as plain ASCII: not across Unicode and punycode, nor before Kubernetes expands $(VAR). */ -}}
+{{- if and $zone $scopeNames (not (regexMatch "[^!-~]|[$][(]" (printf "%s,%s,%s" $zone (join "," $scopeNames) (join "," $filterNames)))) -}}
+  {{- /* An extra name that cannot be compared may be the one they share. A regex of either kind replaces the names. */ -}}
+  {{- $overlap := or (index $settings "regex-domain-filter") (index $settings "regex-domain-exclusion") (regexMatch (printf "[^!-~]|%s" $unreadable) (join "," $extraNames)) -}}
+  {{- range $name := $scopeNames -}}
+    {{- if not (or (eq $name $zone) (hasSuffix (printf ".%s" $zone) $name)) -}}
+      {{- fail (printf "DOMAIN_FILTER entry %q is outside PORKBUN_DOMAIN %q. One release manages one Porkbun zone; install another release for another zone" $name $zone) -}}
+    {{- end -}}
+    {{- range $filter := concat $filterNames $extraNames -}}
+      {{- if or (eq $filter $name) (hasSuffix (printf ".%s" $name) $filter) (hasSuffix (printf ".%s" $filter) $name) -}}
+        {{- $overlap = true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $overlap -}}
+    {{- fail (printf "external-dns.domainFilters (%s) and DOMAIN_FILTER (%s) have no name in common, so nothing would ever be managed" (join ", " (concat $filterNames $extraNames)) (join ", " $scopeNames)) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* Listeners. Leaving one out is safe: the binary defaults to the same address. */ -}}
+{{- if and (hasKey $present "WEBHOOK_LISTEN") (ne (index $literal "WEBHOOK_LISTEN" | default "") "127.0.0.1:8888") -}}
+{{- fail "external-dns.provider.webhook.env WEBHOOK_LISTEN must be exactly 127.0.0.1:8888; the unauthenticated mutation endpoint must remain loopback-only" -}}
+{{- end -}}
+{{- if and (hasKey $present "OPS_LISTEN") (ne (index $literal "OPS_LISTEN" | default "") ":8080") -}}
+{{- fail "external-dns.provider.webhook.env OPS_LISTEN must be exactly :8080 so the Service exposes only health and metrics" -}}
+{{- end -}}
+{{- if ne (index $extraArgs "webhook-provider-url" | default "" | toString) "http://127.0.0.1:8888" -}}
+{{- fail "external-dns.extraArgs.webhook-provider-url must be exactly http://127.0.0.1:8888 so ExternalDNS reaches only the same-Pod provider listener" -}}
+{{- end -}}
+
+{{- /*
+ExternalDNS ignores its own dry-run flag for webhook providers: it logs that
+nothing will be changed and then sends every change, deletes included. Only the
+webhook's DRY_RUN stops them. A setting that cannot be read here counts as on.
+*/ -}}
+{{- if and (hasKey $flags "dry-run") (not (kindIs "bool" (index $flags "dry-run"))) -}}
+{{- fail "external-dns.extraArgs.dry-run must be true or false without quotes: anything else renders as --dry-run=<value>, with which ExternalDNS does not start. For a rehearsal set DRY_RUN to \"true\" in external-dns.provider.webhook.env instead, because the controller's flag does not stop a webhook provider" -}}
+{{- end -}}
+{{- $yes := list "1" "t" "true" "y" "yes" "on" -}}
+{{- $dryRun := index $settings "dry-run" | toString -}}
+{{- /* The webhook does not start with t or y. */ -}}
+{{- if and (or (has ($dryRun | trim | lower) $yes) (regexMatch $unreadable $dryRun)) (not (has (index $literal "DRY_RUN" | default "" | trim | lower) (list "1" "true" "yes" "on"))) -}}
+{{- fail "ExternalDNS's --dry-run does not stop a webhook provider: every change would still be written to Porkbun. Set DRY_RUN to \"true\" in external-dns.provider.webhook.env instead, or remove the controller's setting; one that comes from a reference or a template counts as on, because the chart cannot read it" -}}
+{{- end -}}
+
+{{- /*
+The projected token volume and its mount are this chart's own defaults. An
+override of extraVolumes or extraVolumeMounts, for example for a CA bundle,
+silently replaces them, and the controller then cannot start or cannot reach the
+Kubernetes API.
+*/ -}}
+{{- /* The official chart ignores its serviceAccount setting for an account that it does not create. */ -}}
+{{- $serviceAccount := index $externalDNS "serviceAccount" | default dict -}}
+{{- $automount := index $serviceAccount "create" | ternary (index $serviceAccount "automountServiceAccountToken") "" -}}
+{{- if kindIs "bool" (index $externalDNS "automountServiceAccountToken") -}}
+  {{- $automount = index $externalDNS "automountServiceAccountToken" -}}
+{{- end -}}
+{{- if and (kindIs "bool" $automount) (not $automount) (not (index $settings "kubeconfig")) -}}
+  {{- $volumes := list -}}
+  {{- range $volume := index $externalDNS "extraVolumes" | default list -}}
+    {{- $volumes = append $volumes (index ($volume | default dict) "name") -}}
+  {{- end -}}
+  {{- $mounted := false -}}
+  {{- range $mount := index $externalDNS "extraVolumeMounts" | default list -}}
+    {{- $path := index ($mount | default dict) "mountPath" | default "" | toString | trimSuffix "/" -}}
+    {{- if and (has $path (list "/var/run/secrets/kubernetes.io/serviceaccount" "/run/secrets/kubernetes.io/serviceaccount")) (has (index ($mount | default dict) "name") $volumes) -}}
+      {{- $mounted = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $mounted -}}
+    {{- fail "the ExternalDNS container would have no Kubernetes API token: token automounting is off and external-dns.extraVolumeMounts mounts nothing from external-dns.extraVolumes at /var/run/secrets/kubernetes.io/serviceaccount. Helm replaces lists instead of merging them, so keep the kube-api-access-external-dns entries of extraVolumes and extraVolumeMounts next to your own" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /*
+These two become part of a DNS name, which cannot hold a space. The webhook trims
+it in front of a name, where ExternalDNS then misses its prefix, and refuses it
+inside one.
+*/ -}}
+{{- range $name := list "txtPrefix" "txtSuffix" -}}
+  {{- $value := index $externalDNS $name | default "" | toString -}}
+  {{- if ne $value (trim $value) -}}
+    {{- fail (printf "external-dns.%s %q has surrounding whitespace. With it at the start, ExternalDNS does not recognise its own ownership records, or cannot write them, and never updates or deletes the records they belong to; at the end, YAML drops it. Remove it" $name $value) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /*
+The dependency renders these arguments without quotes, so YAML reads their values
+once more: "team #1" arrives as "team", and two releases can end up as the same
+owner. A leading space does arrive, and the owner in existing records may have it.
+*/ -}}
+{{- range $name := list "txtOwnerId" "txtPrefix" "txtSuffix" "annotationPrefix" "domainFilters" -}}
+  {{- $values := index $externalDNS $name | default "" -}}
+  {{- if not (kindIs "slice" $values) -}}
+    {{- $values = list $values -}}
+  {{- end -}}
+  {{- range $value := $values -}}
+    {{- /* ExternalDNS trims domain filters itself. */ -}}
+    {{- $argument := printf "--flag=%s" (eq $name "domainFilters" | ternary (toString $value | trim) (toString $value)) -}}
+    {{- /* This is a map for "a: b", and the text of the error if YAML cannot read the value. */ -}}
+    {{- $received := printf "- %s" $argument | fromYamlArray | first | toString -}}
+    {{- if ne $received $argument -}}
+      {{- $outcome := "would not reach the controller" -}}
+      {{- $remedy := "Choose" -}}
+      {{- if hasPrefix "--flag=" $received -}}
+        {{- $received = trimPrefix "--flag=" $received -}}
+        {{- $outcome = printf "would reach the controller as %q" $received -}}
+        {{- $remedy = printf "Set %q to keep what a running release uses, or choose" $received -}}
+      {{- end -}}
+      {{- fail (printf "external-dns.%s %q %s, because the official chart renders it without quotes. %s a value that YAML reads the same without them (no \" #\", no \": \", no trailing space)" $name (toString $value) $outcome $remedy) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- /* Ownership. These settings decide which records belong to this release. */ -}}
+{{- $txtOwnerID := index $externalDNS "txtOwnerId" | default "" | toString -}}
 {{- if or (empty $txtOwnerID) (eq (lower $txtOwnerID) "change-me") -}}
 {{- fail "set external-dns.txtOwnerId to a stable value unique to this controller; change-me is not installable" -}}
 {{- end -}}
+{{- if and (contains "," $txtOwnerID) (ne (toString $externalDNS.registry) "noop") -}}
+{{- fail (printf "external-dns.txtOwnerId %q must not contain a comma; ExternalDNS reads the owner back only up to it and then treats every record as someone else's" $txtOwnerID) -}}
+{{- end -}}
+{{- $wildcardReplacement := index $extraArgs "txt-wildcard-replacement" -}}
+{{- if not (has (kindOf $wildcardReplacement) (list "string" "invalid")) -}}
+{{- fail (printf "external-dns.extraArgs.txt-wildcard-replacement must be a string, got %s; put it in quotes, because the official chart renders true as a flag without a value" (kindOf $wildcardReplacement)) -}}
+{{- end -}}
+{{- $wildcardReplacement = $wildcardReplacement | default "" -}}
+{{- if not (regexMatch "^([a-z0-9_]|[a-z0-9_][a-z0-9_-]{0,61}[a-z0-9_])$" $wildcardReplacement) -}}
+{{- fail (printf "external-dns.extraArgs.txt-wildcard-replacement %q must be one valid 1-63 character DNS label in lowercase; ExternalDNS writes it in lowercase but looks it up as configured, so with any other spelling it does not recognise its own wildcard records" $wildcardReplacement) -}}
+{{- end -}}
+{{- if kindIs "bool" (index $flags "txt-cache-interval") -}}
+{{- fail "external-dns.extraArgs.txt-cache-interval needs a duration: the official chart renders true, false and null as a flag without a value, with which ExternalDNS does not start. Remove it; the webhook already caches reads for CACHE_TTL" -}}
+{{- end -}}
+{{- /* A duration is zero if it has no digit but 0. */ -}}
+{{- if and (ne (toString $externalDNS.registry) "noop") (regexMatch (printf "[1-9]|%s" $unreadable) (index $settings "txt-cache-interval" | toString)) -}}
+{{- fail "remove external-dns.extraArgs.txt-cache-interval, or EXTERNAL_DNS_TXT_CACHE_INTERVAL in external-dns.env, or set it to 0. With that cache ExternalDNS can recreate a record without its ownership record, and then never updates or deletes it. It also does not retry a failed change until the cache expires. The webhook already caches reads for CACHE_TTL" -}}
+{{- end -}}
+{{- if and (eq (toString $externalDNS.policy) "sync") (eq (toString $externalDNS.registry) "noop") -}}
+{{- fail "external-dns.registry noop with policy sync deletes every record in scope that Kubernetes does not declare, including ones ExternalDNS never created. Use registry txt, or policy upsert-only; for a zone that belongs to one cluster alone, install the official ExternalDNS chart directly" -}}
+{{- end -}}
 {{- /*
-Validate the raw value. The dependency renders this verbatim, so trimming here
-would let " external-dns.alpha.kubernetes.io/" pass while the controller looks
-for annotation keys that begin with a space. ExternalDNS only requires a
-trailing /, so it would accept that silently, every annotation-derived endpoint
-would vanish from the desired set, and policy=sync would delete the records.
+ExternalDNS only requires a trailing /, so it would accept a prefix that no real
+annotation key starts with. Every annotation-derived endpoint would then vanish
+from the desired set, and policy=sync would delete the records.
 
 Any DNS-subdomain prefix is allowed, not just the two upstream spellings: a
 split-horizon release may legitimately run a custom prefix, and forcing it onto
@@ -81,7 +279,7 @@ one of ours would hide its annotations and cause the very deletion this guards.
 {{- fail (printf "external-dns.annotationPrefix must be a string, got %s" (kindOf $annotationPrefix)) -}}
 {{- end -}}
 {{- if empty $annotationPrefix -}}
-{{- fail "set external-dns.annotationPrefix explicitly; ExternalDNS 0.22 removed the annotation-prefix fallback, so an unset value silently changes which annotations are honoured. Use external-dns.alpha.kubernetes.io/ to preserve existing behaviour, or external-dns.kubernetes.io/ once annotations are migrated" -}}
+{{- fail "set external-dns.annotationPrefix explicitly; ExternalDNS 0.22 removed the annotation-prefix fallback, so an unset value silently changes which annotations are honoured. Use external-dns.alpha.kubernetes.io/ to preserve existing behaviour; the README describes how to move to external-dns.kubernetes.io/ without losing records" -}}
 {{- end -}}
 {{- if ne $annotationPrefix (trim $annotationPrefix) -}}
 {{- fail (printf "external-dns.annotationPrefix %q has surrounding whitespace; it is passed to the controller verbatim, so the prefix would never match a real annotation key" $annotationPrefix) -}}
@@ -92,24 +290,24 @@ one of ours would hide its annotations and cause the very deletion this guards.
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/$" $annotationPrefix) -}}
 {{- fail (printf "external-dns.annotationPrefix %q must be a DNS subdomain followed by / (for example external-dns.alpha.kubernetes.io/)" $annotationPrefix) -}}
 {{- end -}}
-{{- $policy := index $externalDNS "policy" | default "" | trim -}}
-{{- if empty $policy -}}
-{{- fail "set external-dns.policy explicitly; ExternalDNS 0.22 removed the default and requires the flag" -}}
+{{- if and (eq $annotationPrefix "external-dns.alpha.kubernetes.io/") (has (index $settings "enable-legacy-annotation-prefix" | toString | trim | lower) $yes) -}}
+{{- fail "ExternalDNS does not start with enable-legacy-annotation-prefix while external-dns.annotationPrefix is still external-dns.alpha.kubernetes.io/. Set annotationPrefix to external-dns.kubernetes.io/ together with the flag, or remove the flag; the README describes the move under \"Upgrading to ExternalDNS v0.22.0\"" -}}
 {{- end -}}
+
 {{- /*
 The subchart falls back to its appVersion image whenever this tag is empty,
 and a coalesced values dump reintroduces `image.tag: null`. Any floating tag,
 including that fallback, lets the controller runtime change underneath a
 published release with no warning, and older tags carry fixable findings, so
 an upgrade could silently land on a known-vulnerable runtime. Require an exact
-digest instead.
+digest instead. The digest fixes the content wherever it is pulled from, so the
+repository may be a mirror.
 */ -}}
 {{- $controllerImage := index $externalDNS "image" | default dict -}}
-{{- $controllerRepo := index $controllerImage "repository" | default "" -}}
-{{- $controllerTag := index $controllerImage "tag" | default "" -}}
-{{- if ne $controllerRepo "registry.k8s.io/external-dns/external-dns" -}}
-{{- fail (printf "external-dns.image.repository must remain registry.k8s.io/external-dns/external-dns, got %q" $controllerRepo) -}}
+{{- if empty (index $controllerImage "repository") -}}
+{{- fail "external-dns.image.repository must not be empty; the default is registry.k8s.io/external-dns/external-dns" -}}
 {{- end -}}
+{{- $controllerTag := index $controllerImage "tag" | default "" | toString -}}
 {{- if not (regexMatch "^v[0-9]+\\.[0-9]+\\.[0-9]+@sha256:[0-9a-f]{64}$" $controllerTag) -}}
 {{- fail (printf "external-dns.image.tag must pin the ExternalDNS controller to an exact digest (vMAJOR.MINOR.PATCH@sha256:...); got %q. An empty or floating tag lets the controller runtime change without a chart release" $controllerTag) -}}
 {{- end -}}

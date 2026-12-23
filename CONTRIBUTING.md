@@ -21,8 +21,8 @@ Feature requests via the **Feature request** issue template. Be specific about t
 
 1. Fork the repo and create a feature branch
 2. `make lint test helm-check` should pass (lint uses golangci-lint v2)
-3. Add tests for behavior changes - `provider/provider_test.go` uses an in-memory mock of the Porkbun API, so most tests don't need real credentials
-4. Open a PR against `main`. CI runs `vet`, `gofmt`, golangci-lint v2, the race-enabled test suite, and renders both the supported wrapper chart and the direct upstream sidecar values.
+3. Add tests for behavior changes - `provider/provider_test.go` has an in-memory mock of the Porkbun API, and `provider/isolation_test.go` runs whole reconciliations with ExternalDNS's real planner and TXT registry against it, so tests don't need real credentials
+4. Open a PR against `main`. CI runs `vet`, `gofmt`, golangci-lint v2 and the race-enabled test suite, starts the binary and the container image, and renders both the supported wrapper chart and the direct upstream sidecar values.
 
 ## Coding style
 
@@ -55,10 +55,16 @@ curl -H "Content-Type: application/external.dns.webhook+json;version=1" http://l
 
 Maintainers tag a SemVer release (`vX.Y.Z`) on `main`. The `release.yaml` workflow:
 1. Re-runs tests and Helm verification as a publication gate
-2. Builds + pushes a multi-arch image to `ghcr.io/mattgmoser/external-dns-porkbun-webhook`
+2. Builds, attests, starts and scans a multi-arch image at `ghcr.io/mattgmoser/external-dns-porkbun-webhook`, and verifies the attestation
 3. Releases the signed same-Pod wrapper chart from `charts/external-dns-porkbun-webhook` to GitHub Pages
 
+A push to `main` runs the image steps for a `sha-*` candidate as well. Tag only when that run is green: a published version can never be replaced.
+
+If a release run fails, use **Re-run failed jobs**, not **Re-run all jobs**. A full rerun finds the image already published, does not build it again and therefore cannot attest it. If the image has no attestation by then, that version is lost, and the next patch version is the only way out.
+
 Run `scripts/bump-version.sh X.Y.Z` to move the chart's `version` and `appVersion`, the webhook image tags in both chart/default values files, the Artifact Hub image annotation, the version-pinned README commands and links, and CI's link-check exclusion together. Commit your other changes to those files first: it changes nothing if an expected reference is missing, restores the files from git if a write fails, and lists any other mention of the old version for review. Then add the `## X.Y.Z` changelog section. The workflow rejects a `vX.Y.Z` tag unless every release version agrees.
+
+To move to a new official ExternalDNS chart, change the version in `Chart.yaml`, `Chart.lock` and the Makefile together with `EXTERNAL_DNS_CHART_SHA256`, and the places CI names when they disagree. Review the archive that hash belongs to: the release signs it as part of this chart. `templates/NOTES.txt` repeats the controller image tag from `values.yaml`, and CI fails when the two differ.
 
 ## Project structure
 

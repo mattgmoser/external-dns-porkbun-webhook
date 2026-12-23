@@ -5,6 +5,9 @@ LDFLAGS := -s -w -X main.Version=$(VERSION)
 GO_BUILD := CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)"
 CHART := charts/$(BINARY)
 EXTERNAL_DNS_CHART_VERSION := 1.24.0
+# Chart.lock's digest covers only the dependency's name, version and URL, not its
+# contents. This is the SHA-256 of the archive itself; update both together.
+EXTERNAL_DNS_CHART_SHA256 := ebd3e13e32fca4aabf9d07090cca8c4bf4f73bcc89e5254e5650388bdac2e34a
 EXTERNAL_DNS_CHART_REPOSITORY := https://kubernetes-sigs.github.io/external-dns/
 EXTERNAL_DNS_CHART_URL := https://github.com/kubernetes-sigs/external-dns/releases/download/external-dns-helm-chart-$(EXTERNAL_DNS_CHART_VERSION)/external-dns-$(EXTERNAL_DNS_CHART_VERSION).tgz
 
@@ -54,6 +57,7 @@ docker:
 helm-dependency:
 	helm repo add external-dns $(EXTERNAL_DNS_CHART_REPOSITORY) --force-update >/dev/null
 	helm dependency build $(CHART)
+	@echo "$(EXTERNAL_DNS_CHART_SHA256)  $(CHART)/charts/external-dns-$(EXTERNAL_DNS_CHART_VERSION).tgz" | shasum -a 256 -c -
 
 .PHONY: helm-lint
 helm-lint: helm-dependency

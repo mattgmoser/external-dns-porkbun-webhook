@@ -7,6 +7,10 @@ set -euo pipefail
 # go.mod are checked by running verify-go-version.sh itself, so a Go bump never
 # requires editing this file.
 
+# CI runs this in the step whose output names the real release. Keep the
+# fixtures' versions out of it.
+unset GITHUB_OUTPUT
+
 script="$(cd "$(dirname "$0")" && pwd)/verify-go-version.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -25,14 +29,19 @@ check() {
   fi
 }
 
-# go.mod variants: the toolchain line wins; without one the go directive must
-# name an exact release.
+# go.mod variants: the higher of the go directive and the toolchain line counts,
+# and it must name an exact release.
 gomod_case() { printf 'module example.invalid/test\n\n%s\n' "$2" > "$work/$1.mod"; echo "$work/$1.mod"; }
 check pass go-directive-only 'FROM golang:1.27.3-alpine AS build' "$(gomod_case go-only 'go 1.27.3')"
 check fail go-directive-only-mismatch 'FROM golang:1.27.2-alpine AS build' "$(gomod_case go-only-mismatch 'go 1.27.3')"
 check fail go-directive-minor-only 'FROM golang:1.27.3-alpine AS build' "$(gomod_case go-minor 'go 1.27')"
 check pass toolchain-wins-over-go $'FROM golang:1.27.3-alpine AS build' "$(gomod_case toolchain-wins $'go 1.27.0\n\ntoolchain go1.27.3')"
 check fail toolchain-wins-mismatch 'FROM golang:1.27.0-alpine AS build' "$(gomod_case toolchain-wins-mismatch $'go 1.27.0\n\ntoolchain go1.27.3')"
+check fail go-above-toolchain 'FROM golang:1.27.5-alpine AS build' "$(gomod_case go-above $'go 1.27.6\n\ntoolchain go1.27.4')"
+check pass go-above-toolchain-matching 'FROM golang:1.27.6-alpine AS build' "$(gomod_case go-above-matching $'go 1.27.6\n\ntoolchain go1.27.4')"
+check fail go-above-toolchain-two-digits 'FROM golang:1.27.9-alpine AS build' "$(gomod_case go-above-two-digits $'go 1.27.10\n\ntoolchain go1.27.9')"
+check pass go-minor-below-toolchain 'FROM golang:1.27.4-alpine AS build' "$(gomod_case go-minor-below $'go 1.27\n\ntoolchain go1.27.4')"
+check fail go-minor-above-toolchain 'FROM golang:1.28.0-alpine AS build' "$(gomod_case go-minor-above $'go 1.28\n\ntoolchain go1.27.4')"
 check fail toolchain-default 'FROM golang:1.27.3-alpine AS build' "$(gomod_case toolchain-default $'go 1.27.3\n\ntoolchain default')"
 check fail no-go-version 'FROM golang:1.27.3-alpine AS build' "$(gomod_case none '')"
 check pass platform-flag-and-stage 'FROM --platform=$BUILDPLATFORM golang:1.27.2-alpine AS build'
@@ -40,7 +49,11 @@ check fail digest-pinned-rejected 'FROM golang:1.27.2-alpine@sha256:f92b6ef800e4
 check pass lowercase 'from golang:1.27.2-alpine as build'
 check pass fully-qualified 'FROM docker.io/library/golang:1.27.2 AS build'
 check pass two-matching-stages $'FROM golang:1.27.2-alpine AS tools\nFROM golang:1.27.2-alpine AS build'
-check fail patch-mismatch 'FROM golang:1.27.3-alpine AS build'
+check pass newer-builder 'FROM golang:1.27.3-alpine AS build'
+check pass newer-builder-two-digits 'FROM golang:1.27.10-alpine AS build'
+check pass newer-minor-builder 'FROM golang:1.28.0-alpine AS build'
+check fail older-builder 'FROM golang:1.27.1-alpine AS build'
+check fail newer-builders-disagree $'FROM golang:1.27.4-alpine AS tools\nFROM golang:1.27.3-alpine AS build'
 check fail arg-interpolated $'ARG GO_VERSION=1.27.2\nFROM golang:${GO_VERSION}-alpine AS build'
 check fail floating-minor 'FROM golang:1.27-alpine AS build'
 check fail untagged 'FROM golang AS build'
@@ -92,6 +105,15 @@ check pass stage-named-golang $'FROM golang:1.27.2-alpine AS golang\nFROM alpine
 check fail heredoc-mention $'FROM golang:1.27.2-alpine AS build\nCOPY <<EOF /notes\nFROM golang:1.27.1-alpine\nEOF'
 check fail shell-argument-from-flag $'FROM golang:1.27.2-alpine AS build\nRUN echo --from=golang:1.27.1-alpine'
 check fail shell-argument-mention $'FROM golang:1.27.2-alpine AS build\nRUN apk add --no-cache golang'
+
+# In GitHub Actions the check hands the builder's release to setup-go.
+printf '%s\n' 'FROM golang:1.27.3-alpine AS build' > "$work/Dockerfile"
+: > "$work/output"
+GITHUB_OUTPUT="$work/output" "$script" "$work/Dockerfile" "$work/go.mod" >/dev/null
+if [[ "$(cat "$work/output")" != 'version=1.27.3' ]]; then
+  echo "FAIL step output: got $(cat "$work/output")" >&2
+  failures=$((failures + 1))
+fi
 
 if (( failures != 0 )); then
   echo "$failures verify-go-version case(s) failed" >&2

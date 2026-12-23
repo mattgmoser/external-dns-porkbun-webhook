@@ -1,13 +1,58 @@
-external-dns-porkbun-webhook {{ .Chart.AppVersion }} is installed through the
-official ExternalDNS 1.24.0 chart.
+{{- $externalDNS := index .Values "external-dns" -}}
+{{- $namespace := index $externalDNS "namespaceOverride" | default .Release.Namespace -}}
+{{- $webhookImage := $externalDNS.provider.webhook.image -}}
+{{- $webhookVersion := $webhookImage.tag | toString | splitList "@" | first -}}
+{{- /* The tag in values.yaml, which a template cannot read once it is overridden. scripts/verify-chart.sh fails if they differ. */ -}}
+{{- $bundledController := "v0.24.0@sha256:a80a146d2540fa138565e404f0625157271071a06093021f27ae19d8316d10f9" -}}
+{{- /* ExternalDNS lowercases both. */ -}}
+{{- $prefix := index $externalDNS "txtPrefix" | default "" | lower -}}
+{{- $suffix := index $externalDNS "txtSuffix" | default "" | lower -}}
+{{- /* What shares the first label of an ownership record with the host name, for the longest default type. */ -}}
+{{- $label := printf "%s%s" (splitList "." $prefix | last) (splitList "." $suffix | first) -}}
+{{- if not (contains "%{record_type}" (print $prefix $suffix)) -}}
+  {{- $label = print "cname-" $label -}}
+{{- end -}}
+{{- $limit := $label | replace "%{record_type}" "cname" | len | sub 63 -}}
+Chart {{ .Chart.Name }} {{ .Chart.Version }} is installed through the official
+ExternalDNS chart. These images are running:
+
+  webhook     {{ $webhookImage.repository }}:{{ $webhookImage.tag }}
+  controller  {{ $externalDNS.image.repository }}:{{ $externalDNS.image.tag }}
+{{- if or (ne $webhookVersion .Chart.AppVersion) (ne (toString $externalDNS.image.tag) $bundledController) }}
+
+WARNING: your values pin other images than this chart was released with
+(webhook {{ .Chart.AppVersion }}, ExternalDNS {{ $bundledController }}),
+so this upgrade did not update them.
+Unless that is intended, delete external-dns.image and
+external-dns.provider.webhook.image from your values file and upgrade again.
+{{- end }}
+{{- if or $suffix (not (contains "%{record_type}" $prefix)) (not (hasSuffix "." $prefix)) }}
+
+NOTE: with this txtPrefix or txtSuffix, the ownership record of a bare domain
+gets a name outside that domain. This release cannot manage a hostname that is
+equal to PORKBUN_DOMAIN or to a DOMAIN_FILTER entry; the webhook leaves such a
+name alone and logs an error. A hostname whose first label is longer than
+{{ $limit }} characters can end up without an ownership record and is then never updated.
+Do not change an established prefix to fix either: ExternalDNS would no longer
+recognise the records it owns.
+{{- end }}
+{{- /* Any other text in between tells AAAA from A. */}}
+{{- if or (regexMatch "%[{]record_type[}]a*$" $prefix) (regexMatch "^a*%[{]record_type[}]" $suffix) }}
+
+NOTE: this txtPrefix or txtSuffix has no -, . or _ between %{record_type} and the
+host name. ExternalDNS can then mistake the ownership record of one name for that
+of another: AAAA for www reads as A for aaawww, or with a suffix for wwwaaa.
+Avoid IPv6 records in this release, or plan a migration to a prefix or suffix
+with such a separator.
+{{- end }}
 
 The ExternalDNS controller and Porkbun webhook share one Pod. The provider API
 listens only on 127.0.0.1:8888; the Service exposes the separate ops endpoint.
 
 Check both containers:
-  kubectl -n {{ .Release.Namespace }} get pods
-  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c external-dns
-  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c webhook
+  kubectl -n {{ $namespace }} get pods
+  kubectl -n {{ $namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c external-dns
+  kubectl -n {{ $namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c webhook
 
 Keep external-dns.txtOwnerId, external-dns.txtPrefix, and
 external-dns.extraArgs.txt-wildcard-replacement stable after records have been
