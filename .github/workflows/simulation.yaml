@@ -1,0 +1,43 @@
+name: simulation
+
+# Plays new random histories of clusters, people and a zone every night. The test
+# suite only plays the same few each time. If one ends wrong, the log shows the
+# smallest history that still does, and how to play it again; see "Simulating
+# failures" in CONTRIBUTING.md.
+on:
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How many seconds to play each kind of history
+        default: '60'
+
+permissions:
+  contents: read
+
+jobs:
+  play:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find the Go release the image is built with
+        id: go
+        run: scripts/verify-go-version.sh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: true
+      - name: Play new histories
+        env:
+          EACH: ${{ inputs.seconds || '60' }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # Every run and every shard gets seeds that no other one uses.
+          from=$(( GITHUB_RUN_NUMBER * 1000000 + SHARD * 250000 ))
+          go test ./provider -run '^TestSimulation$' -v -timeout 50m -sim.seconds "$EACH" -sim.from "$from"

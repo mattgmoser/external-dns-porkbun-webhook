@@ -21,8 +21,26 @@ Feature requests via the **Feature request** issue template. Be specific about t
 
 1. Fork the repo and create a feature branch
 2. `make lint test helm-check` should pass (lint uses golangci-lint v2)
-3. Add tests for behavior changes - `provider/provider_test.go` has an in-memory mock of the Porkbun API, and `provider/isolation_test.go` runs whole reconciliations with ExternalDNS's real planner and TXT registry against it, so tests don't need real credentials
+3. Add tests for behavior changes - `provider/provider_test.go` has an in-memory mock of the Porkbun API, and `provider/isolation_test.go` runs whole reconciliations with ExternalDNS's real planner and TXT registry against it, so tests don't need real credentials. If you change how the provider reads or writes records, also [let the simulation play](#simulating-failures) for a few minutes
 4. Open a PR against `main`. CI runs `vet`, `gofmt`, golangci-lint v2 and the race-enabled test suite, starts the binary and the container image, and renders both the supported wrapper chart and the direct upstream sidecar values.
+
+## Simulating failures
+
+Most bugs in this provider are about what happens after a request has failed: which records are ours, and which still have an ownership record. `provider/simulation_test.go` looks for them by playing random histories. In each, clusters change what they want, requests fail, get lost or take effect late, Pods stop, and people edit the zone. At the end it checks that every name is as wanted, that every record has its ownership record, and that nobody else's record was touched. It uses this provider, the real Porkbun client and ExternalDNS's own planner and TXT registry on a fake clock, and never the network.
+
+`go test` plays the same few histories of each kind every time, and a workflow plays new ones every night. To do that yourself:
+
+```sh
+go test ./provider -run TestSimulation -v -sim.seconds 60 -sim.from $RANDOM
+```
+
+If a history ends wrong, the test prints the smallest version of it that still does, and the command that plays the original again with its full log:
+
+```sh
+go test ./provider -run 'TestSimulation/^people$' -sim.seed 4711 -v
+```
+
+A few outcomes are accepted, because no client could do better or because the README describes them. Each has its reason beside the rule; search for `Accepted` in `provider/simulation_*_test.go`. If you learn something about Porkbun that its documentation does not say, teach it to `simZone.refusal` first and see what breaks.
 
 ## Coding style
 

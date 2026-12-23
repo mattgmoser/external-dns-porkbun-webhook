@@ -43,6 +43,9 @@ jobs:
           args: --timeout=5m
       - name: test
         run: go test -race -coverprofile=coverage.out ./...
+      # The race detector is slow, so the step above plays only a few histories.
+      - name: Simulate failures
+        run: go test ./provider -run '^TestSimulation$' -v
       - name: Start the webhook and check what the chart relies on
         run: |
           make build
