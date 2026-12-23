@@ -13,16 +13,15 @@
         provider in one Pod, with the provider API restricted to loopback.
       </p>
       <pre><code>helm repo add edns-porkbun https://mattgmoser.github.io/external-dns-porkbun-webhook
-helm repo update
-helm show values edns-porkbun/external-dns-porkbun-webhook &gt; external-dns-porkbun-values.yaml
-# Edit every example domain, Secret, and TXT ownership value.
-helm upgrade --install external-dns edns-porkbun/external-dns-porkbun-webhook \
-  --namespace external-dns --create-namespace \
-  --values external-dns-porkbun-values.yaml</code></pre>
+helm repo update</code></pre>
       <p>
-        Read the complete prerequisites and migration guidance in the
-        <a href="https://github.com/mattgmoser/external-dns-porkbun-webhook#quickstart-helm">project README</a>,
-        or view the package on
+        Then follow the
+        <a href="https://github.com/mattgmoser/external-dns-porkbun-webhook#quickstart-helm">quickstart in the project README</a>.
+        It has a short values file to start from. Do not use a file with all default
+        values: it would keep the old image versions on every upgrade.
+      </p>
+      <p>
+        The package is also on
         <a href="https://artifacthub.io/packages/helm/external-dns-porkbun-webhook/external-dns-porkbun-webhook">Artifact Hub</a>.
       </p>
     </main>
