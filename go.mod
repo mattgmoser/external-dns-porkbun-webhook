@@ -3,7 +3,7 @@ module github.com/mattgmoser/external-dns-porkbun-webhook
 go 1.27.5
 
 require (
-	github.com/miekg/dns v1.1.74
+	github.com/miekg/dns v1.1.75
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/net v0.65.0
 	sigs.k8s.io/external-dns v0.24.0
